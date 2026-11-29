@@ -13,6 +13,7 @@
 static uint8_t live_serial;
 static uint8_t accepted_configuration[64];
 static FlightLogData_t latest_data;
+static double bmp280_reference_m = NAN;
 
 void Logger_SetLiveSerial(uint8_t enabled) { live_serial = enabled; }
 void Logger_SetLoopTiming(float dt_ms)
@@ -41,12 +42,17 @@ void Logger_SetConfiguration(const uint8_t *data, uint8_t length)
         (SENSOR_SRF05_ENABLED ? 4u : 0u) | (SENSOR_BMP280_ENABLED ? 8u : 0u);
 }
 
+void Logger_SetBmp280Reference(void)
+{
+    bmp280_reference_m = SENSOR_BMP280_ENABLED ? flightData.fly_altitude : NAN;
+}
+
 static FlightRecorderRecord_t make_record(const FlightLogData_t *d, uint8_t state)
 {
     FlightRecorderRecord_t record = {
         .timestamp_ms = HAL_GetTick(), .state = state,
         .flags = (d->Vz_valid ? 1u : 0u) |
-                 (flightData.takeoff_altitude_valid ? 2u : 0u) |
+                 (flightData.takeoff_altitude_available ? 2u : 0u) |
                  (d->altitude_control_active ? 4u : 0u) |
                  (d->mixer_limited ? 8u : 0u) |
                  (SENSOR_MPU6050_ENABLED ? 16u : 0u) |
@@ -58,7 +64,8 @@ static FlightRecorderRecord_t make_record(const FlightLogData_t *d, uint8_t stat
             d->Gz_p, d->Gz_i, d->Gz_d, d->altitude_p, d->altitude_i, d->altitude_d,
             d->loop_dt_ms, d->altitude_target, d->roll_rate_dps, d->pitch_rate_dps},
         .attitude_trace = d->attitude_trace,
-        .srf05_trace = d->srf05_trace
+        .srf05_trace = d->srf05_trace,
+        .bmp280_relative_cm = (float)((flightData.fly_altitude - bmp280_reference_m) * 100.0)
     };
     return record;
 }
@@ -95,6 +102,7 @@ void Logger_PrepareDownload(void)
 
 void Logger_BeginFlight(void)
 {
+    if (!isfinite(bmp280_reference_m)) Logger_SetBmp280Reference();
     const uint16_t yaw_target = (uint16_t)Config.yaw.target;
     accepted_configuration[9] = (uint8_t)yaw_target;
     accepted_configuration[10] = (uint8_t)(yaw_target >> 8);
@@ -112,7 +120,11 @@ void Logger_BeginFlight(void)
 
 void Logger_EndFlight(uint8_t reason, uint16_t error, uint8_t hal_status, uint8_t state)
 {
-    if (!FlightRecorder_IsRecording()) return;
+    if (!FlightRecorder_IsRecording())
+    {
+        bmp280_reference_m = NAN;
+        return;
+    }
     update_sensor_snapshot();
     FlightRecorderRecord_t record = make_record(&latest_data, state);
     record.error = error;
@@ -122,12 +134,13 @@ void Logger_EndFlight(uint8_t reason, uint16_t error, uint8_t hal_status, uint8_
     for (unsigned i = 6; i <= 10; i++) record.values[i] = 0.0f;
     FlightRecorder_Record(&record, true);
     FlightRecorder_End(reason, error, hal_status, record.timestamp_ms);
+    bmp280_reference_m = NAN;
 }
 
 static void log_full_serial_sample(const FlightRecorderRecord_t *record)
 {
-    /* 336-byte v7 snapshot + CRC16 -> 452 Base64 characters. Including
-     * LiveLog= and newline: 461 bytes, at most 4610 bytes/s at 115200 8N1.
+    /* 340-byte v8 snapshot + CRC16 -> 456 Base64 characters. Including
+     * LiveLog= and newline: 465 bytes, at most 4650 bytes/s at 115200 8N1.
      * The existing asynchronous UART queue keeps transmission nonblocking. */
     uint8_t packet[FLIGHT_RECORDER_LIVE_BLOB_SIZE + 2u];
     uint8_t config[64];

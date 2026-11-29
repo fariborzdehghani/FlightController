@@ -45,6 +45,7 @@ typedef struct {
 
 void Logger_LogFlightData(const FlightLogData_t *log_data);
 void Logger_SetConfiguration(const uint8_t *data, uint8_t length);
+void Logger_SetBmp280Reference(void);
 void Logger_BeginFlight(void);
 void Logger_EndFlight(uint8_t reason, uint16_t error, uint8_t hal_status, uint8_t state);
 void Logger_SetLiveSerial(uint8_t enabled);

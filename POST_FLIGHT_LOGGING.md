@@ -1,7 +1,7 @@
 # Radio diagnostics, flight logs and playback
 
 Direct serial ARM-to-DISARM recordings now automatically include full-precision
-v7 samples and IMU/SRF05 traces at up to 10 Hz on updated aircraft firmware and
+v8 samples with IMU and SRF05 traces and BMP280 height at up to 10 Hz on updated aircraft firmware and
 desktop builds. The serial stream preserves every float bit in each transmitted
 snapshot; the onboard recorder retains its higher sampling rate independently.
 See [DESKTOP_FLIGHT_WORKFLOW.md](DESKTOP_FLIGHT_WORKFLOW.md) for stream framing,
@@ -182,8 +182,8 @@ Loop timing continues accumulating, but the downloaded average/count remain froz
 for that transfer. A fresh download captures the updated average/count.
 
 The recorder starts on an **accepted TAKEOFF** and samples at most once per
-10 ms. It keeps the latest 512 records: about 5.12 seconds at 100 Hz, or
-7.68 seconds with the observed 15 ms control-loop period. Sampling follows
+10 ms. It keeps the latest 502 records, about 5.02 seconds at 100 Hz or
+7.53 seconds with the observed 15 ms control-loop period. Sampling follows
 actual control updates rather than a new timer interrupt.
 Longer tests overwrite the oldest records, and the download reports the
 number overwritten. A forced first and final event preserve short attempts,
@@ -198,7 +198,10 @@ Samples contain roll/pitch/yaw, yaw rate, vertical velocity and validity,
 distance-sensor altitude and validity, base throttle, all four motor outputs,
 roll/pitch/yaw-rate/altitude PID terms, roll/pitch totals, loop timestep, altitude
 target, altitude-control engagement, mixer limiting, and roll/pitch gyro rates
-with their validity flag. Roll follows MPU6050 Gy and pitch follows Gx, matching
+with their validity flag. Both download profiles also include the unfiltered
+BMP280 height change in centimetres from ARM, or from TAKEOFF if the ARM
+reading was unavailable. Missing readings stay unavailable. This channel
+reports barometric height independently of the altitude controller. Roll follows MPU6050 Gy and pitch follows Gx, matching
 the existing attitude axis mapping. The final event includes
 the stop state and application error, with motor commands set to zero. Its PID
 terms are the last calculated terms, not a calculation made after stopping.
@@ -209,10 +212,10 @@ targets come from this snapshot rather than whatever happens to be typed in
 the current desktop settings. Invalid altitude/velocity measurements appear
 as gaps in graphs and N/A in labels; their raw values remain in the saved data.
 
-The sample ring uses **106,496 bytes (104 KiB)**; metadata and bookkeeping are small fixed
+The sample ring uses **106,424 bytes** within its 104 KiB budget; metadata and bookkeeping are small fixed
 buffers. There is no allocation, file I/O, flash writing, or radio log streaming
 while flying. Radio mode also avoids formatting live serial telemetry.
-The current Debug build uses **116,024 bytes of 128 KiB main RAM**, including
+The current Debug build uses **116,392 bytes of 128 KiB main RAM**, including
 the recorder and the linker's reserved heap/stack. RAM is not cleared/copied
 as a whole on every test, and download reads the ring in chronological order
 without creating another onboard copy.
@@ -285,11 +288,11 @@ path uses the same envelope. Aircraft radio TX is polled without waiting in
 the flight loop, allowing the LED, UART and watchdog to keep running. Motors
 are always stopped before log-transfer or final checksum work.
 
-Default blob format is now **4** (compact PID log); full-precision downloads use
-format **7**. The 64-byte packet transport remains version **1** on all three
-projects. The desktop can still open format-1 through format-6 recordings.
+The default blob is **format 9** (compact PID log). Full-precision downloads use
+**format 8**. The 64-byte packet transport remains version **1** on all three
+projects. The desktop can open recordings in formats 1 through 9.
 Blob layout: 64-byte header, 64-byte frozen configuration snapshot,
-chronological 50-byte compact or 208-byte full records, then chronological 104-byte messages, all
+chronological 52-byte compact or 212-byte full records, then chronological 104-byte messages, all
 little-endian. Stop reason 4 means a disarmed diagnostic snapshot; only this
 kind may contain configuration byte 0 equal to zero (not yet configured).
 In the log snapshot only,
@@ -328,7 +331,7 @@ byte severity at 6 (0 information, 1 error), byte text length at 7,
 then up to 96 UTF-8 text bytes at 8. Counts are bounded to 16 messages.
 
 Each record has uint32 timestamp at 0; state byte at 4; flags at 5 (Vz valid=1,
-altitude valid=2, altitude control=4, mixer limited=8, gyro rates valid=16,
+altitude available=2, altitude control=4, mixer limited=8, gyro rates valid=16,
 gradual landing=32);
 uint16 error at 6. In format 3, twenty-nine float32 values follow at offset 8: roll, pitch, yaw, Gz, Vz,
 altitude, base throttle, M1..M4, roll P/I/D/total, pitch P/I/D/total,
@@ -340,6 +343,10 @@ a 10 ms minimum interval, as do formats 4 through 7. Format 5 preserves format 3
 Format 6 preserves that 192-byte prefix and appends the 16-byte SRF05 trace.
 Format 7 keeps the same 208-byte record, replacing redundant age with raw echo
 distance and using the spare trace byte for the specific filter result.
+Format 8 appends a float32 BMP280 relative height in centimetres at byte 208.
+Format 9 appends a signed int16 equivalent with 1 cm resolution at byte 50 in
+the format-4 record. The missing-value encodings are NaN in format 8 and
+-32768 in format 9. Formats 8 and 9 retain at most 502 samples.
 
 Format 4 replaces the float payload with 21 signed little-endian int16 values:
 
@@ -356,15 +363,16 @@ Format 4 replaces the float payload with 21 signed little-endian int16 values:
 
 Full floats remain in the onboard ring. Encoding and representability checks
 run only during a disarmed BEGIN, so sampling rate and flight-loop work are
-unchanged. If any retained compact field is nonfinite or its scaled value is
-outside -32767..32767, the entire transfer automatically uses format 7 with
+unchanged. If any ordinary compact field is nonfinite or its scaled value is
+outside -32767..32767, or the finite BMP280 reading is out of that range, the
+entire transfer automatically uses format 8 with
 header flag bit 1 set. Nothing is clipped. Explicit full downloads clear that
 flag. A retried BEGIN for the same active transfer keeps its original profile,
 bytes and checksum even if byte 3 changes.
 
 The desktop defaults to **Compact PID log**; **Full precision + sensor traces** can
 download the same onboard flight again with the IMU and SRF05 traces, yaw,
-yaw-rate PID and altitude PID channels.
+yaw-rate PID and altitude PID channels. Both profiles include BMP280 height.
 Those eight channels are absent from compact downloads and decode as unavailable
 (NaN), never zero. The compact 3D view uses a fixed heading and labels it as such.
 All messages, stop information, flags and configuration bytes are preserved.
@@ -465,10 +473,12 @@ identifies this behavior, including in compact logs. Older recordings without
 the flag show damping mode unknown; the estimator source signature alone does
 not identify controller changes.
 
-The sensor validity window is unchanged: altitude becomes unavailable after
-more than 300 ms without an accepted echo. The flight response now distinguishes
-unconfirmed takeoff from airborne flight, as described below. A near-ground
-baseline alone does not enable the airborne altitude-loss response.
+Altitude becomes stale for flight control after more than 300 ms without an
+accepted echo. After the first valid height, the log continues reporting the
+last valid estimate until tracking resumes. The sample's altitude flag then
+means a value is available to plot. Use SRF05 echo age and the loss/recovery
+events to identify held intervals. A near-ground baseline alone does not
+enable the airborne altitude-loss response.
 
 Download **Full precision + sensor traces** and select **SRF05 freshness** in
 Overview. The chart shows the age of the last accepted measurement, independently
@@ -506,7 +516,7 @@ Older logs do not invent raw distance/filter details. Compact logs omit all trac
 | 0 | Invalid filter input (or SRF05 disabled) |
 | 1 | Accepted |
 | 2 | Rejected due to tilt |
-| 3 | Waiting for the first three echoes to establish the median |
+| 3 | Waiting for enough matching echoes to establish the first height |
 | 4 | Duplicate or out-of-order timestamp |
 | 5 | Echo outside the acquisition median or accepted-history motion allowance |
 | 6 | Echo differs too far from the predicted altitude (innovation gate) |
@@ -572,7 +582,7 @@ then follows the existing disarm/configuration process.
 This is a bounded throttle fallback, not measured vertical-speed or touchdown
 control: it cannot guarantee a soft landing without usable height feedback. The
 rate needs restrained, low-height validation on this aircraft before free flight.
-A long descent can overwrite early samples in the existing 512-record ring;
+A long descent can overwrite early samples in the 502-record ring;
 start/end ticks and diagnostic messages still describe the full attempt.
 
 ## Echo-based altitude tracking and takeoff handover (2026-10-24)
@@ -583,36 +593,63 @@ the innovation gate rejected the nearby floor. Once freshness expired, the
 prediction froze and preserved that incorrect reference. The later invalid
 -6.43 cm value was a cached number, not physical height.
 
-With SRF05 enabled, height and vertical speed now use a two-state,
-constant-velocity filter driven by accepted distance echoes. IMU attitude still
-provides tilt compensation, but motor vibration and accelerometer offset are
-not integrated into this height prediction. The existing IMU-only/BMP280 paths
-are unchanged. Invalid/nonpositive echoes are rejected; a negative extrapolated
-height is never published as valid. Median rejection, tilt rejection, timestamp
-validation and the 300 ms maximum accepted-echo age remain in force.
+The current SRF05 estimator tracks height, vertical speed, and residual
+accelerometer bias. Accepted, tilt-corrected echoes update the filter. The
+calibrated, low-pass-filtered IMU acceleration is limited to ±3 m/s² and helps
+predict between echoes for up to 300 ms. The reported height then holds its
+last valid value until tracking resumes. BMP280 remains a separate diagnostic
+channel when SRF05 is enabled. Invalid echoes and negative extrapolated
+heights are excluded from the usable estimate.
 
-The median window is used only for initial acquisition, which requires three
-coherent echoes. Established tracking checks each echo against the prediction
+Initial acquisition normally requires three coherent echoes. During automatic
+takeoff acquisition, two consecutive tilt-corrected heights within 2 cm and
+100 ms of each other can establish height anywhere in the usable range.
+Vertical speed still needs further samples. The controller confirms liftoff
+separately. Established tracking checks each echo against the prediction
 and the motion allowance from independently retained accepted height/speed.
 Rejected spikes never enter this trusted history, so two large outliers cannot
 veto the next nearby echo through a contaminated raw median.
 
 Nearby recovery still requires three fresh, locally consistent echoes near
 the last accepted echo. Its allowance is 8 cm plus bounded movement based on
-the last sonar-derived velocity, capped at 20 cm total. During ARMED, normal
-takeoff ramping and altitude-controlled climb/FLYING, repeated distant surfaces
-remain rejected.
+the last sonar-derived velocity, capped at 20 cm total. During ARMED and
+active altitude control, a distant group of echoes cannot replace a stale track.
 
-Core permits wider stale-track reacquisition with motors stopped, an
-already-latched landing, or an unconfirmed takeoff whose base-throttle ramp has
-paused after losing previously usable height. It requires at least five fresh coherent echoes over
+While disarmed or armed at idle, the raw trace can show distant reflections
+even when the aircraft is on the ground. Altitude and Vz are invalid in these
+states. TAKEOFF or entry into manual throttle starts fresh acquisition and
+discards any pending ground pulse. A first echo can take time to appear above
+the approximately 8 cm blind zone. The unavailable message indicates loss
+after the first accepted flight echo.
+
+Core permits wider stale-track reacquisition during landing and while
+automatic takeoff is waiting for height. Candidate echoes
+can accumulate during the initial throttle ramp. A candidate can replace the
+old track once its last accepted echo is over 300 ms old. The estimator
+models echo scatter as 5% of tracked height, bounded to 1–6 cm. The motion
+check allows three times that scatter or 8 cm, whichever is larger, plus the
+existing motion allowance. The new echo cannot widen its own gate.
+Reacquisition requires at least five fresh coherent echoes over
 250-500 ms, with at most two inconsistent echoes in that candidate run; a third
 starts a new candidate. Candidate velocity is bounded to +/-1 m/s, candidate
 echo gaps cannot exceed 300 ms, and duplicate/old timestamps, invalid input or
 tilt rejection clear confirmation. An isolated spike neither moves the candidate
-nor adds confidence. Disabling permission clears partial evidence before arming
-or normal climbing. Output remains invalid until confirmation; speed then warms
-up conservatively. Recovery never cancels landing. During paused takeoff, the
+nor adds confidence. After 400 ms without an accepted echo, the filter can
+also fit a constant-height or moving track through at least five of the last
+seven rejected echoes, including the newest. The matching echoes must span
+250–500 ms, and this wider trend search requires at least two accepted echoes
+in the previous track. The median-based recovery remains available. Disabling
+wider recovery clears its partial candidate.
+
+Established or previously reacquired tracks can also recover locally after
+240–500 ms without an accepted echo. This fit examines up to 800 ms of recent
+echoes and requires at least four matching observations across 250 ms,
+including the newest echo and at least two previously accepted echoes. Once
+the last accepted echo is over 300 ms old, the fit also needs two matching
+echoes from after that echo. Both trend fits limit the slope to ±2 m/s.
+During a dropout the reported height holds its last
+valid value, while flight control waits for fresh height. Speed warms up
+conservatively after reacquisition. Recovery never cancels landing. During takeoff, the
 controller separately requires three distinct accepted echoes spanning 150 ms
 before resuming the ramp near the baseline or handing over after a confirmed
 rise. Baseline echoes cannot count toward rise confirmation. Initial absence
@@ -627,8 +664,9 @@ height: a stable different reflecting surface remains observationally ambiguous.
 
 Normal liftoff and an already-reached takeoff goal now require at least three
 distinct accepted echoes spanning 150 ms. Cached control-loop samples cannot
-confirm liftoff. A usable height at/above the goal pauses the ramp and permits
-handover without another 5 cm rise. The initial takeoff target is capped at the
+confirm liftoff. A usable height at or above the goal pauses the ramp. Initial
+handover requires a 5 cm rise from a post-command reference even when the
+first reading exceeds the goal. The initial takeoff target is capped at the
 configured goal. Above-goal handover preserves the applied collective, bounds
 its correction at the configured takeoff ramp rate, and holds altitude I during
 that correction; takeoff feedforward does not increase while already above goal.

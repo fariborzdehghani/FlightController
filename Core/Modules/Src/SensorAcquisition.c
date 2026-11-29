@@ -21,11 +21,11 @@ static uint8_t sensor_acquisition_ready;
 static uint8_t bmp280_unavailable_reported;
 
 static uint8_t srf05_measurement_pending;
+static uint8_t flight_height_enabled;
 static uint8_t srf05_have_success;
 static uint8_t srf05_unavailable_reported;
 static uint32_t last_srf05_attempt_ms;
 static uint32_t last_srf05_success_ms;
-static uint32_t srf05_monitor_started_ms;
 
 static SensorAcquisitionResult_t SensorAcquisition_Result(
     SensorAcquisitionError_t error, HAL_StatusTypeDef hal_status)
@@ -41,8 +41,13 @@ static void SensorAcquisition_ApplyVelocityEstimate(void)
       VelocityEstimator_GetEstimate();
   sensor_data.Vz = estimate.vertical_velocity_ms;
   sensor_data.Vz_valid = estimate.vertical_velocity_valid;
-  sensor_data.takeoff_altitude = estimate.srf05_altitude_cm;
   sensor_data.takeoff_altitude_valid = estimate.srf05_altitude_valid;
+  if (estimate.srf05_altitude_valid)
+  {
+    sensor_data.takeoff_altitude = estimate.srf05_altitude_cm;
+    sensor_data.takeoff_altitude_available = 1U;
+  }
+  /* A stale estimate leaves the last valid reported height in place. */
 }
 
 static void SensorAcquisition_ResetSrf05(void)
@@ -52,20 +57,28 @@ static void SensorAcquisition_ResetSrf05(void)
   srf05_unavailable_reported = 0U;
   last_srf05_attempt_ms = 0U;
   last_srf05_success_ms = 0U;
-  srf05_monitor_started_ms = 0U;
   sensor_data.srf05_trace = (Srf05Trace_t){0};
+  sensor_data.takeoff_altitude = 0.0;
+  sensor_data.takeoff_altitude_available = 0U;
+}
+
+void SensorAcquisition_SetFlightHeightEnabled(uint8_t enabled)
+{
+  if (!SENSOR_SRF05_ENABLED || flight_height_enabled == enabled) return;
+  flight_height_enabled = enabled;
+  /* A pulse triggered on the ground may finish after the TAKEOFF command. */
+  SRF05_CancelMeasurement();
+  SensorAcquisition_ResetSrf05();
+  sensor_data.srf05_trace.valid = sensor_acquisition_ready;
+  VelocityEstimator_ResetSrf05Filter();
+  SensorAcquisition_ApplyVelocityEstimate();
 }
 
 static void SensorAcquisition_UpdateSrf05Availability(uint32_t now_ms)
 {
-  const uint8_t measurement_is_stale =
-      srf05_have_success
-          ? ((now_ms - last_srf05_success_ms) >
-             SENSOR_ACQUISITION_SRF05_MAX_GAP_MS)
-          : ((now_ms - srf05_monitor_started_ms) >
-             SENSOR_ACQUISITION_SRF05_MAX_GAP_MS);
-
-  if (!measurement_is_stale || srf05_unavailable_reported)
+  /* Below the usable range, waiting for the first echo is expected. */
+  if (!srf05_have_success ||
+      now_ms - last_srf05_success_ms <= SENSOR_ACQUISITION_SRF05_MAX_GAP_MS)
   {
     return;
   }
@@ -73,8 +86,7 @@ static void SensorAcquisition_UpdateSrf05Availability(uint32_t now_ms)
   VelocityEstimator_HandleSrf05Timeout();
   SensorAcquisition_ApplyVelocityEstimate();
   srf05_have_success = 0U;
-  srf05_monitor_started_ms = now_ms;
-  LogError(2006, "SRF05 unavailable: altitude and Vz disabled");
+  LogError(2006, "SRF05 unavailable: holding last reported altitude; Vz disabled");
   srf05_unavailable_reported = 1U;
 }
 
@@ -201,6 +213,7 @@ static SensorAcquisitionResult_t SensorAcquisition_WaitForYawStable(void)
 
 void SensorAcquisition_Init(void)
 {
+  flight_height_enabled = 0U;
   sensor_acquisition_ready = 0U;
   bmp280_unavailable_reported = 0U;
   sensor_data.roll_deg = 0.0;
@@ -217,6 +230,7 @@ void SensorAcquisition_Init(void)
   sensor_data.fly_altitude = 0.0;
   sensor_data.takeoff_altitude = 0.0;
   sensor_data.takeoff_altitude_valid = 0U;
+  sensor_data.takeoff_altitude_available = 0U;
   sensor_data.attitude_trace = (AttitudeTrace_t){0};
 
   VelocityEstimator_Init();
@@ -275,7 +289,6 @@ SensorAcquisitionResult_t SensorAcquisition_Start(void)
     sensor_data.srf05_trace.valid = 1U;
     last_srf05_attempt_ms =
         started_ms - SENSOR_ACQUISITION_SRF05_SAMPLE_MS;
-    srf05_monitor_started_ms = started_ms;
   }
 
   sensor_acquisition_ready = 1U;
@@ -314,9 +327,10 @@ SensorAcquisitionResult_t SensorAcquisition_Update(double dt)
         sensor_data.srf05_trace.last_echo_ms = sample_time_ms;
         sensor_data.srf05_trace.raw_distance_cm = takeoff_altitude_cm;
         sensor_data.srf05_trace.flags |= SRF05_TRACE_HAVE_ECHO;
-        const VelocityEstimatorSrf05Result_t measurement_result =
-            VelocityEstimator_CorrectSrf05Altitude(
-                (double)takeoff_altitude_cm * 0.01, sample_time_ms);
+        const VelocityEstimatorSrf05Result_t measurement_result = flight_height_enabled
+            ? VelocityEstimator_CorrectSrf05Altitude(
+                  (double)takeoff_altitude_cm * 0.01, sample_time_ms)
+            : VELOCITY_ESTIMATOR_SRF05_REJECTED;
         SensorAcquisition_ApplyVelocityEstimate();
         sensor_data.srf05_trace.filter_result = (uint8_t)measurement_result;
         sensor_data.srf05_trace.result =
@@ -412,6 +426,7 @@ SensorAcquisitionResult_t SensorAcquisition_Update(double dt)
 void SensorAcquisition_Stop(void)
 {
   sensor_acquisition_ready = 0U;
+  flight_height_enabled = 0U;
   if (SENSOR_SRF05_ENABLED)
   {
     SRF05_CancelMeasurement();

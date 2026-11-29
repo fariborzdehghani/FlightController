@@ -10,9 +10,12 @@ and TAKEOFF. The maximum throttle also bounds the initial liftoff search.
 - The initial ramp starts at arm throttle. No usable SRF05 height below this
   aircraft's approximately 8 cm reporting threshold is expected. The existing
   time limits and maximum throttle still bound this phase.
-- Liftoff requires a measured 5 cm rise from the first usable baseline (or
-  height already at the goal), with three accepted echoes spanning 150 ms.
-  Height loss after initial reporting pauses the ramp for guarded recovery.
+- While disarmed or armed at idle, the logger records raw echoes with altitude
+  and vertical speed marked invalid. TAKEOFF starts a fresh set of measurements.
+- Liftoff requires a measured rise of 5 cm from a post-command reference,
+  confirmed by at least three distinct accepted echoes spanning 150 ms.
+  A stationary reflection above the target can pause the throttle ramp once
+  tracking starts, but cannot confirm liftoff by itself.
 - At confirmation, the average applied motor command seeds the hover estimate.
   The altitude target moves toward the selected height at 20 cm/s. Altitude
   PID supplies climb and braking corrections; there is no further blind ramp

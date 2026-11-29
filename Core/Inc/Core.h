@@ -94,8 +94,9 @@ typedef struct {
     double Vz;                 // Estimated world Z-axis velocity in m/s (positive upward)
     uint8_t Vz_valid;          // 1 when the vertical-velocity estimate is usable
     double fly_altitude;       // Current altitude read from barometer
-    double takeoff_altitude;   // Current altitude read from distance sensor
-    uint8_t takeoff_altitude_valid; // 1 when the distance-sensor altitude is usable
+    double takeoff_altitude;   // Current or held altitude from distance sensor
+    uint8_t takeoff_altitude_valid; // 1 when altitude is fresh enough for flight control
+    uint8_t takeoff_altitude_available; // 1 once this attempt has a valid altitude to report
     AttitudeTrace_t attitude_trace;
     Srf05Trace_t srf05_trace;
 } FlightData_t;

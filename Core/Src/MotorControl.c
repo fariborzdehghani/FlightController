@@ -3,6 +3,10 @@
 #include "stm32f4xx_hal.h"
 #include <math.h>
 
+/* Disabled for normal flight. Enable only with propellers removed, then
+ * rebuild/reflash: sends 2000 us for 2 seconds, then 1000 us for 2 seconds. */
+// #define MOTOR_STARTUP_ESC_CALIBRATION
+
 static TIM_HandleTypeDef *Motor1, *Motor2, *Motor3, *Motor4;
 
 static uint32_t duty_cycle;
@@ -21,19 +25,26 @@ HAL_StatusTypeDef Motors_Init(TIM_HandleTypeDef *motor1_timer,
   Motor3 = motor3_timer;
   Motor4 = motor4_timer;
 
+#ifdef MOTOR_STARTUP_ESC_CALIBRATION
+  /* Set the high endpoint before starting PWM: do not send a low-throttle
+   * pulse first, which could make the ESCs enter normal operation. */
+  Motors_StartCalibration();
+#endif
+
   // Start PWM
   if (HAL_TIM_PWM_Start(Motor1, TIM_CHANNEL_1) != HAL_OK ||
       HAL_TIM_PWM_Start(Motor2, TIM_CHANNEL_1) != HAL_OK ||
       HAL_TIM_PWM_Start(Motor3, TIM_CHANNEL_1) != HAL_OK ||
       HAL_TIM_PWM_Start(Motor4, TIM_CHANNEL_1) != HAL_OK) {
+    (void)Motors_SetSpeed((MotorSpeeds_t){0});
     return HAL_ERROR;
   }
 
-  // HAL_Delay(1000);
-  // Motors_StartCalibration();
-  // HAL_Delay(2000);
-  // Motors_FinishCalibration();
-  // HAL_Delay(2000);
+#ifdef MOTOR_STARTUP_ESC_CALIBRATION
+  HAL_Delay(2000);
+  Motors_FinishCalibration();
+  HAL_Delay(2000);
+#endif
 
   if (Motors_UpdateDutyCycle(Motor1, MOTOR_ABSOLUTE_MIN_THROTTLE) != HAL_OK ||
       Motors_UpdateDutyCycle(Motor2, MOTOR_ABSOLUTE_MIN_THROTTLE) != HAL_OK ||
@@ -61,7 +72,7 @@ void Motors_FinishCalibration(void) {
   (void)Motors_UpdateDutyCycle(Motor3, MOTOR_ABSOLUTE_MIN_THROTTLE);
   (void)Motors_UpdateDutyCycle(Motor4, MOTOR_ABSOLUTE_MIN_THROTTLE);
 
-  LogInformation(1001, "Motors Calibrated!");
+  LogInformation(1001, "ESC calibration signals sent; confirm ESC tones");
 }
 
 HAL_StatusTypeDef Motors_SetSpeed(MotorSpeeds_t speeds) {

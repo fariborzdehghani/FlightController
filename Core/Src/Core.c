@@ -260,13 +260,15 @@ void Core_init(void)
    * session. Calibrate and warm the estimators once at boot, then keep their
    * cached data current from Core_loop(). */
   SensorAcquisition_Init();
-  const SensorAcquisitionResult_t sensor_start_result =
-      SensorAcquisition_Start();
+
+  const SensorAcquisitionResult_t sensor_start_result = SensorAcquisition_Start();
+
   if (AppError_SetSensorAcquisitionResult(sensor_start_result) != HAL_OK)
   {
     Core_EnterFault(AppError_GetMessage());
     return;
   }
+
   flightData = SensorAcquisition_GetFlightData();
   hardware_ready = 1U;
 
@@ -317,13 +319,8 @@ void Core_loop(void)
 
   if (hardware_ready)
   {
-    /* Wider recovery may restore a stopped/landing track or an unconfirmed
-     * takeoff whose base-throttle ramp is explicitly paused. */
     VelocityEstimator_SetSrf05ReacquisitionAllowed(
-        droneState.state == DRONE_STATE_INIT ||
-        droneState.state == DRONE_STATE_CONFIGURED ||
-        droneState.state == DRONE_STATE_FAULT || FlightControl_IsLanding() ||
-        FlightControl_IsTakeoffRecovery());
+        FlightControl_IsLanding() || FlightControl_IsAcquiringTakeoffHeight());
     const SensorAcquisitionResult_t sensor_result =
         SensorAcquisition_Update(dt);
     flightData = SensorAcquisition_GetFlightData();
@@ -639,15 +636,6 @@ void HandlePackage(const uint8_t *data, uint8_t length)
         break;
       }
 
-      if (flightData.takeoff_altitude_valid &&
-          Config.takeoffAltitudeCm <
-              flightData.takeoff_altitude + TAKEOFF_MIN_CLIMB_CM)
-      {
-        LogError(2002,
-                 "TAKEOFF rejected: altitude target is too close");
-        break;
-      }
-
       if (SENSOR_MPU6050_ENABLED && SENSOR_SRF05_ENABLED)
       {
         FlightControl_BeginTakeoff();
@@ -695,6 +683,7 @@ void HandlePackage(const uint8_t *data, uint8_t length)
 
     if (FlightControl_Start() == HAL_OK)
     {
+      Logger_SetBmp280Reference();
       droneState.state = DRONE_STATE_ARMED;
       const uint32_t armed_time = HAL_GetTick();
       last_command_time = armed_time;

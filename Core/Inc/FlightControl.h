@@ -15,8 +15,8 @@ uint8_t FlightControl_IsManualThrottle(void);
 double FlightControl_GetHoverThrottleEstimate(void);
 uint8_t FlightControl_IsTakeoffComplete(void);
 uint8_t FlightControl_IsLanding(void);
-/* Unconfirmed takeoff is holding its base throttle to reacquire fresh height. */
-uint8_t FlightControl_IsTakeoffRecovery(void);
+/* Automatic takeoff is waiting for height before engaging altitude control. */
+uint8_t FlightControl_IsAcquiringTakeoffHeight(void);
 void FlightControl_RequestLanding(void);
 uint8_t FlightControl_IsLandingComplete(void);
 void FlightControl_Stop(void);

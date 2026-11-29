@@ -6,7 +6,9 @@
 _Static_assert(sizeof(float) == 4u, "Log format requires 32-bit floats");
 _Static_assert(sizeof(FlightRecorderRecord_t) == FLIGHT_RECORDER_RECORD_SIZE,
                "Log record wire layout changed");
-/* Format 7 reuses the format-6 trace bytes; the sample RAM budget is unchanged. */
+_Static_assert(offsetof(FlightRecorderRecord_t, bmp280_relative_cm) == 208u,
+               "BMP280 height wire offset changed");
+/* Retain the sample RAM budget as fields are added. */
 _Static_assert(FLIGHT_RECORDER_CAPACITY * FLIGHT_RECORDER_RECORD_SIZE <= 104u * 1024u,
                "Recorder exceeds the 104 KB sample budget");
 #ifndef FLIGHT_LOG_ESTIMATOR_ID
@@ -25,7 +27,8 @@ static uint16_t wire_record_size = FLIGHT_RECORDER_RECORD_SIZE;
 static uint8_t compact_record[FLIGHT_RECORDER_COMPACT_RECORD_SIZE];
 static uint16_t compact_index;
 static bool compact_cached;
-/* Format 4: signed little-endian int16 values after the unchanged 8-byte prefix.
+/* Format 9: signed little-endian int16 values after the 8-byte prefix.
+ * Format 4's fields are followed by the BMP280 reading.
  * Order/scales must match FlightLogSession.cs. No value is silently clipped. */
 static const uint8_t compact_fields[] = {
   0, 1, 27, 28, 11, 12, 13, 14, 15, 16, 17, 18,
@@ -35,7 +38,7 @@ static const float compact_scales[] = {
   100, 100, 100, 100, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000,
   100, 100, 100, 100, 100, 10, 10, 1000, 100
 };
-_Static_assert(sizeof(compact_fields) * 2u + 8u == FLIGHT_RECORDER_COMPACT_RECORD_SIZE,
+_Static_assert(sizeof(compact_fields) * 2u + 10u == FLIGHT_RECORDER_COMPACT_RECORD_SIZE,
                "Compact record layout changed");
 /* Kept from boot, independently of flight samples. Frozen during downloads. */
 static uint8_t events[FLIGHT_RECORDER_EVENT_CAPACITY][FLIGHT_RECORDER_EVENT_SIZE];
@@ -67,6 +70,8 @@ static bool can_compact(void)
       float value = record->values[compact_fields[j]] * compact_scales[j];
       if (!isfinite(value) || value < -32767.0f || value > 32767.0f) return false;
     }
+    const float barometer_cm = record->bmp280_relative_cm;
+    if (isfinite(barometer_cm) && fabsf(barometer_cm) > 32767.0f) return false;
   }
   return true;
 }
@@ -97,6 +102,9 @@ static const uint8_t *encode_compact(uint16_t index)
       int16_t value = (int16_t)lroundf(record->values[compact_fields[j]] * compact_scales[j]);
       write16(compact_record + 8u + j * 2u, (uint16_t)value);
     }
+    const float barometer_cm = record->bmp280_relative_cm;
+    const int16_t barometer = isfinite(barometer_cm) ? (int16_t)lroundf(barometer_cm) : INT16_MIN;
+    write16(compact_record + FLIGHT_RECORDER_COMPACT_RECORD_SIZE - 2u, (uint16_t)barometer);
     compact_index = index;
     compact_cached = true;
   }

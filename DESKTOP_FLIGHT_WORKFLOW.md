@@ -30,16 +30,16 @@ use an `SFL1` header, CRC32 and JSON payload, and coexist with existing `FDL1`
 onboard downloads. Serial capture includes received messages, source boot ticks
 when supplied, altitude validity and desktop arrival time relative to ARM.
 Updated firmware automatically sends full-precision serial samples with both
-IMU and SRF05 traces. These preserve the same 32-bit floating-point values and
+IMU and SRF05 traces, plus BMP280 relative height from ARM. These preserve the same 32-bit floating-point values and
 trace fields as a full onboard download, at the existing live rate of at most
 10 samples/second (one snapshot per 100 ms; typically about 106 ms between
 records). This rate is lower than the onboard recorder's 10 ms minimum interval;
 the stream does not include every intervening IMU read or SRF05 attempt.
 
-Each `LiveLog=` line contains a Base64-encoded v7 header, the actual applied
-configuration, one 208-byte full-precision record, and a CRC16. The 338-byte
-packet becomes 452 Base64 characters, or 461 bytes including marker/newline.
-At most 4,610 bytes/second uses about 40% of 115200 baud with 8N1 framing.
+Each `LiveLog=` line contains a Base64-encoded v8 header, the actual applied
+configuration, one 212-byte full-precision record, and a CRC16. The 342-byte
+packet becomes 456 Base64 characters, or 465 bytes including marker/newline.
+At most 4,650 bytes/second uses about 40% of 115200 baud with 8N1 framing.
 The existing interrupt-driven transmit queue remains nonblocking, and the
 onboard ring/download contents are independent of live-frame encoding.
 
@@ -50,7 +50,7 @@ as **full precision + sensor traces** and preserves the device's estimator
 settings in the archive. Invalid height/velocity remain invalid. Damaged frames
 are discarded and an error is retained in the desktop recording's messages.
 
-The desktop still reads old `Data=` JSON senders and earlier serial files;
+The desktop still reads v7 live frames, old `Data=` JSON senders and earlier serial files;
 those records cannot gain traces that were never captured. A session with no
 received telemetry is saved with its ARM/end messages but has no playback.
 Flash updated aircraft firmware and restart the updated desktop to use full

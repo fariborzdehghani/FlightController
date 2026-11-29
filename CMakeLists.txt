@@ -38,6 +38,7 @@ add_subdirectory(cmake/stm32cubemx)
 # Core.c starts the watchdog after sensor calibration, rather than in the
 # generated startup sequence. Keep its HAL driver enabled across regeneration.
 target_compile_definitions(stm32cubemx INTERFACE HAL_IWDG_MODULE_ENABLED)
+target_sources(STM32_Drivers PRIVATE Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_iwdg.c)
 
 # Link directories setup
 target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE

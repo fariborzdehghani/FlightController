@@ -140,14 +140,8 @@ void FlightControl_BeginTakeoff(void)
   current_throttle_command = Config.armThrottle;
   hover_throttle_estimate = Config.armThrottle;
   takeoff_started_ms = HAL_GetTick();
+  SensorAcquisition_SetFlightHeightEnabled(1U);
   flightData = SensorAcquisition_GetFlightData();
-  takeoff_height_seen = FlightControl_HasFreshTakeoffHeight();
-  if (takeoff_height_seen &&
-      flightData.takeoff_altitude < Config.takeoffAltitudeCm)
-  {
-    takeoff_baseline_cm = flightData.takeoff_altitude;
-    takeoff_baseline_valid = 1U;
-  }
 }
 
 uint8_t FlightControl_IsTakeoffComplete(void)
@@ -177,6 +171,7 @@ uint8_t FlightControl_AdjustThrottle(int8_t direction)
     if (droneState.state != DRONE_STATE_FLYING && current_throttle_command == 0.0)
       current_throttle_command = Config.armThrottle;
     manual_throttle_active = 1U;
+    SensorAcquisition_SetFlightHeightEnabled(1U);
     manual_height_seen = altitude_control_active || takeoff_height_seen ||
                          droneState.state == DRONE_STATE_FLYING;
     altitude_control_active = 0U;
@@ -260,10 +255,10 @@ static void FlightControl_LearnHoverThrottle(double dt)
   hover_throttle_estimate = learned;
 }
 
-uint8_t FlightControl_IsTakeoffRecovery(void)
+uint8_t FlightControl_IsAcquiringTakeoffHeight(void)
 {
   return droneState.state == DRONE_STATE_TAKEOFF && !landing_active &&
-      !altitude_control_active && takeoff_recovery_active;
+      !manual_throttle_active && !altitude_control_active;
 }
 
 void FlightControl_RequestLanding(void)
@@ -532,28 +527,24 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
       {
         takeoff_height_seen = 1U;
       }
-      else if (takeoff_height_seen && !takeoff_recovery_active)
-      {
-        takeoff_recovery_active = 1U;
-        /* Keep the existing base command. Attitude corrections and mixer
-         * limits can still change individual motor outputs while paused. */
-        LogInformation(1001, "Takeoff height lost: throttle ramp paused for echo recovery");
-      }
+      /* Intermittent near-ground echoes do not confirm liftoff. Losing them
+       * must not latch recovery and stop the initial throttle ramp. Recovery
+       * is entered above only when active altitude control loses height. */
       const uint8_t at_target = height_usable &&
           flightData.takeoff_altitude >= Config.takeoffAltitudeCm;
       uint8_t rise_observed = 0U;
       if (height_usable)
       {
-        if (!takeoff_baseline_valid && !at_target)
+        if (!takeoff_baseline_valid || flightData.takeoff_altitude < takeoff_baseline_cm)
         {
-          /* Below the SRF05 range at startup: establish a baseline on the
-           * first usable reading, then require a further measured rise. */
+          /* A stationary far reflection can persist after TAKEOFF. Establish
+           * a post-command reference, including when the first echo is high. */
           takeoff_baseline_cm = flightData.takeoff_altitude;
           takeoff_baseline_valid = 1U;
         }
-        rise_observed = at_target || (takeoff_baseline_valid &&
-            flightData.takeoff_altitude >=
-                takeoff_baseline_cm + TAKEOFF_MIN_CLIMB_CM);
+        rise_observed = flightData.takeoff_altitude >=
+            takeoff_baseline_cm + TAKEOFF_MIN_CLIMB_CM ||
+            (takeoff_recovery_active && at_target);
         const Srf05Trace_t *trace = &flightData.srf05_trace;
         if (rise_observed || takeoff_recovery_active)
         {
@@ -838,6 +829,7 @@ void FlightControl_Stop(void)
   PID_Reset(&pid_altitude);
   Motors_Reset(&Motors_Speed);
   (void)Motors_SetSpeed(Motors_Speed);
+  SensorAcquisition_SetFlightHeightEnabled(0U);
   flightData = SensorAcquisition_GetFlightData();
 }
 
