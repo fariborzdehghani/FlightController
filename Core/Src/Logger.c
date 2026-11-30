@@ -4,6 +4,7 @@
 #include "FlightRecorder.h"
 #include "FlightControl.h"
 #include "SensorConfig.h"
+#include "SensorAcquisition.h"
 #include "AppError.h"
 #include <string.h>
 #include <math.h>
@@ -66,6 +67,20 @@ static FlightRecorderRecord_t make_record(const FlightLogData_t *d, uint8_t stat
         .attitude_trace = d->attitude_trace,
         .srf05_trace = d->srf05_trace,
         .bmp280_relative_cm = (float)((flightData.fly_altitude - bmp280_reference_m) * 100.0)
+    };
+    const AltitudeFusionEstimate_t fusion = SensorAcquisition_GetAltitudeFusion();
+    record.altitude_fusion = (AltitudeFusionTrace_t) {
+        .height_cm = fusion.height_m * 100.0f,
+        .velocity_ms = fusion.velocity_ms,
+        .sigma_height_cm = fusion.sigma_height_m * 100.0f,
+        .sigma_velocity_ms = fusion.sigma_velocity_ms,
+        .bmp_relative_cm = fusion.bmp_relative_m * 100.0f,
+        .bmp_sample_ms = fusion.bmp_sample_ms,
+        .status = (uint8_t)fusion.status,
+        .sonar_decision = (uint8_t)fusion.sonar_decision,
+        .bmp_decision = (uint8_t)fusion.bmp_decision,
+        .flags = (fusion.imu_used ? 1u : 0u) | (fusion.offset_calibrated ? 2u : 0u) |
+                 (flightData.takeoff_altitude_available ? 4u : 0u)
     };
     return record;
 }
@@ -139,8 +154,7 @@ void Logger_EndFlight(uint8_t reason, uint16_t error, uint8_t hal_status, uint8_
 
 static void log_full_serial_sample(const FlightRecorderRecord_t *record)
 {
-    /* 340-byte v8 snapshot + CRC16 -> 456 Base64 characters. Including
-     * LiveLog= and newline: 465 bytes, at most 4650 bytes/s at 115200 8N1.
+    /* The longest Base64 frame is 505 bytes with the marker and newline.
      * The existing asynchronous UART queue keeps transmission nonblocking. */
     uint8_t packet[FLIGHT_RECORDER_LIVE_BLOB_SIZE + 2u];
     uint8_t config[64];

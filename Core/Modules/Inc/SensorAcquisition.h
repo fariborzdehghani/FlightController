@@ -2,6 +2,8 @@
 #define SENSOR_ACQUISITION_H
 
 #include "Core.h"
+#include "AltitudeFusion.h"
+#include "SensorConfig.h"
 
 typedef enum
 {
@@ -21,9 +23,11 @@ typedef struct
 
 void SensorAcquisition_Init(void);
 SensorAcquisitionResult_t SensorAcquisition_Start(void);
-SensorAcquisitionResult_t SensorAcquisition_Update(double dt);
-/* Ground echoes remain available in the raw trace. Start each flight with
- * fresh triggers and an empty SRF05 estimate. */
+SensorAcquisitionResult_t SensorAcquisition_Update(uint8_t allow_sonar_reacquisition);
+void SensorAcquisition_ArmAltitudeFusion(uint32_t now_ms);
+AltitudeFusionEstimate_t SensorAcquisition_GetAltitudeFusion(void);
+/* Ground echoes remain available in the raw trace. Begin flight prediction
+ * with the pre-arm reference and a fresh SRF05 trigger. */
 void SensorAcquisition_SetFlightHeightEnabled(uint8_t enabled);
 void SensorAcquisition_Stop(void);
 uint8_t SensorAcquisition_IsReady(void);

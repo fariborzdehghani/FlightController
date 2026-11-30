@@ -92,11 +92,10 @@ typedef struct {
     double roll_rate_dps;      // Gyroscope Y: same axis as roll_deg
     double pitch_rate_dps;     // Gyroscope X: same axis as pitch_deg
     double Vz;                 // Estimated world Z-axis velocity in m/s (positive upward)
-    uint8_t Vz_valid;          // 1 when the vertical-velocity estimate is usable
+    uint8_t Vz_valid;          // 1 when the controller publishes fused vertical speed
     double fly_altitude;       // Current altitude read from barometer
-    double takeoff_altitude;   // Current or held altitude from distance sensor
-    uint8_t takeoff_altitude_valid; // 1 when altitude is fresh enough for flight control
-    uint8_t takeoff_altitude_available; // 1 once this attempt has a valid altitude to report
+    double takeoff_altitude;   // Current fused altitude in cm
+    uint8_t takeoff_altitude_available; // 1 when the controller publishes fused altitude
     AttitudeTrace_t attitude_trace;
     Srf05Trace_t srf05_trace;
 } FlightData_t;
@@ -140,7 +139,7 @@ typedef struct {
     double armThrottle;
     double takeoffThrottleRampPerSecond;
     double takeoffAltitudeCm;
-    uint8_t disableSrf05Failsafe; // 0 keeps the default automatic altitude-loss landing.
+    uint8_t disableSrf05Failsafe; // Legacy config field. 0 enables takeoff timeout landing.
     double pidMaxIPart;
     double pidMaxOutput;    // Add this new field
     PIDConfig_t pitch;
@@ -162,7 +161,7 @@ extern MotorSpeeds_t Motors_Speed;
 extern PID_t pid_roll;  // PID controller for roll axis
 extern PID_t pid_pitch; // PID controller for pitch axis
 extern PID_t pid_Gz;    // PID controller for Gz (angular velocity) axis
-extern PID_t pid_altitude; // PID controller for SRF05 altitude
+extern PID_t pid_altitude; // PID controller for fused altitude
 extern FlightData_t flightData;
 
 #ifdef __cplusplus

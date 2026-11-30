@@ -10,19 +10,18 @@ and TAKEOFF. The maximum throttle also bounds the initial liftoff search.
 - The initial ramp starts at arm throttle. No usable SRF05 height below this
   aircraft's approximately 8 cm reporting threshold is expected. The existing
   time limits and maximum throttle still bound this phase.
-- While disarmed or armed at idle, the logger records raw echoes with altitude
-  and vertical speed marked invalid. TAKEOFF starts a fresh set of measurements.
-- Liftoff requires a measured rise of 5 cm from a post-command reference,
-  confirmed by at least three distinct accepted echoes spanning 150 ms.
-  A stationary reflection above the target can pause the throttle ramp once
-  tracking starts, but cannot confirm liftoff by itself.
+- TAKEOFF starts the fusion estimator from its pre-arm reference. The
+  calculated height and speed feed the controller through takeoff, hover
+  and landing.
+- Liftoff requires a fused rise of 5 cm held for 150 ms across at least
+  three control updates.
 - At confirmation, the average applied motor command seeds the hover estimate.
   The altitude target moves toward the selected height at 20 cm/s. Altitude
   PID supplies climb and braking corrections; there is no further blind ramp
   toward a guessed hover value. Actual motion depends on control tuning.
-- Once the final target is held, learning requires one second of distinct,
-  fresh accepted echoes, valid vertical speed within 0.10 m/s, roll and pitch
-  within 5 degrees, low angular rates and unsaturated PID/mixer output.
+- Once the final target is held, learning requires one second with fused
+  vertical speed within 0.10 m/s, roll and pitch within 5 degrees, low angular
+  rates and unsaturated PID/mixer output.
   A small steady height error is allowed so it can be trimmed even with zero
   altitude Ki. This is a provisional estimate, not proof of equilibrium.
 - The baseline slowly follows average applied collective with a 5 second
@@ -30,13 +29,11 @@ and TAKEOFF. The maximum throttle also bounds the initial liftoff search.
   altitude I is available, the change is subtracted from I to avoid counting
   the same correction twice. With zero I or a clamped I term, any remaining
   collective change is still limited by that learning rate.
-- Learning pauses during motion, tilt, missing/invalid measurements,
-  saturation, recovery or landing. A stopped flight retains its last estimate
+- Learning pauses during motion, tilt, saturation or landing. A stopped flight retains its last estimate
   for logging; a new start/takeoff learns again. Nothing is written to flash.
 
-The existing SRF05 automatic-landing option retains its meaning. Disabling it
-can leave the aircraft searching up to maximum throttle without height feedback;
-this option cannot provide automatic altitude hold when height is unavailable.
+The takeoff timeout landing option controls the liftoff and target-settle
+timeouts. The controller uses the fused estimate throughout flight.
 LAND, DISARM, heartbeat and maximum-angle behavior remain in place.
 
 This feature controls height and attitude. Horizontal position hold requires

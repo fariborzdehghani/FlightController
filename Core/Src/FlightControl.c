@@ -9,25 +9,16 @@
 #include "Tools.h"
 #include <math.h>
 
-#define TAKEOFF_CONFIRM_MIN_ECHOES 3U
-#define TAKEOFF_MAX_ECHO_GAP_MS 300U
+#define TAKEOFF_CONFIRM_MIN_SAMPLES 3U
 
 static double current_throttle_command;
 static uint8_t manual_throttle_active;
-static uint8_t manual_height_seen;
 static double hover_throttle_estimate;
 static double hover_learning_dwell_s;
-static uint32_t hover_learning_last_echo_ms;
 static uint8_t previous_mixer_limited;
 static uint32_t takeoff_started_ms;
-static uint8_t takeoff_baseline_valid;
-static double takeoff_baseline_cm;
-static uint8_t takeoff_height_seen;
-static uint8_t takeoff_recovery_active;
-static uint8_t liftoff_confirm_echoes;
-static uint8_t liftoff_confirming_rise;
-static uint32_t liftoff_first_echo_ms;
-static uint32_t liftoff_last_echo_ms;
+static uint8_t liftoff_confirm_samples;
+static double liftoff_confirm_s;
 static uint8_t takeoff_collective_slew_active;
 static uint8_t altitude_control_active;
 static double altitude_target_cm;
@@ -44,22 +35,14 @@ static AppErrorCode_t landing_reason;
 static void FlightControl_ResetTakeoff(void)
 {
   manual_throttle_active = 0U;
-  manual_height_seen = 0U;
   takeoff_started_ms = 0U;
-  takeoff_baseline_valid = 0U;
-  takeoff_baseline_cm = 0.0;
-  takeoff_height_seen = 0U;
-  takeoff_recovery_active = 0U;
-  liftoff_confirm_echoes = 0U;
-  liftoff_confirming_rise = 0U;
-  liftoff_first_echo_ms = 0U;
-  liftoff_last_echo_ms = 0U;
+  liftoff_confirm_samples = 0U;
+  liftoff_confirm_s = 0.0;
   takeoff_collective_slew_active = 0U;
   altitude_control_active = 0U;
   altitude_target_cm = 0.0;
   takeoff_settled_s = 0.0;
   hover_learning_dwell_s = 0.0;
-  hover_learning_last_echo_ms = 0U;
   previous_mixer_limited = 0U;
   landing_active = 0U;
   landing_complete = 0U;
@@ -89,7 +72,6 @@ static void FlightControl_BeginLanding(AppErrorCode_t reason)
       fmax(Motors_Speed.back_right, Motors_Speed.back_left));
   current_throttle_command = landing_initial_throttle;
   altitude_control_active = 0U;
-  takeoff_recovery_active = 0U;
   takeoff_collective_slew_active = 0U;
   takeoff_settled_s = 0.0;
   PID_Reset(&pid_altitude);
@@ -99,9 +81,7 @@ static void FlightControl_BeginLanding(AppErrorCode_t reason)
   }
   else
   {
-    LogError(2007, reason == APP_ERROR_ALTITUDE_UNAVAILABLE
-                     ? "Altitude lost: gradual throttle-down landing started"
-                     : "Takeoff timeout: gradual throttle-down landing started");
+    LogError(2007, "Takeoff timeout: gradual throttle-down landing started");
   }
 }
 
@@ -117,16 +97,6 @@ static double FlightControl_SlewValue(double current, double target,
     return fmax(current - max_step, target);
   }
   return current;
-}
-
-static uint8_t FlightControl_HasFreshTakeoffHeight(void)
-{
-  const Srf05Trace_t *trace = &flightData.srf05_trace;
-  return flightData.takeoff_altitude_valid &&
-      isfinite(flightData.takeoff_altitude) &&
-      flightData.takeoff_altitude >= 0.0 && trace->valid &&
-      (trace->flags & SRF05_TRACE_HAVE_ACCEPTED) &&
-      HAL_GetTick() - trace->last_accepted_ms <= TAKEOFF_MAX_ECHO_GAP_MS;
 }
 
 void FlightControl_BeginTakeoff(void)
@@ -172,10 +142,7 @@ uint8_t FlightControl_AdjustThrottle(int8_t direction)
       current_throttle_command = Config.armThrottle;
     manual_throttle_active = 1U;
     SensorAcquisition_SetFlightHeightEnabled(1U);
-    manual_height_seen = altitude_control_active || takeoff_height_seen ||
-                         droneState.state == DRONE_STATE_FLYING;
     altitude_control_active = 0U;
-    takeoff_recovery_active = 0U;
     takeoff_collective_slew_active = 0U;
     takeoff_settled_s = 0.0;
     PID_Reset(&pid_altitude);
@@ -203,8 +170,6 @@ static void FlightControl_LearnHoverThrottle(double dt)
       altitude_control_active && !landing_active &&
       !takeoff_collective_slew_active && !previous_mixer_limited &&
       altitude_target_cm == Config.takeoffAltitudeCm &&
-      FlightControl_HasFreshTakeoffHeight() && flightData.Vz_valid &&
-      isfinite(flightData.Vz) &&
       fabs(flightData.Vz) <= HOVER_LEARN_MAX_SPEED_MS &&
       fabs(flightData.roll_deg) <= HOVER_LEARN_MAX_TILT_DEG &&
       fabs(flightData.pitch_deg) <= HOVER_LEARN_MAX_TILT_DEG &&
@@ -212,25 +177,7 @@ static void FlightControl_LearnHoverThrottle(double dt)
       fabs(flightData.pitch_rate_dps) <= 5.0 &&
       fabs(flightData.Gz) <= 5.0 &&
       pid_sum > pid_altitude.min_output && pid_sum < pid_altitude.max_output;
-  if (!steady)
-  {
-    hover_learning_dwell_s = 0.0;
-    hover_learning_last_echo_ms = 0U;
-    return;
-  }
-
-  /* Only distinct accepted echoes build the dwell; cached control updates
-   * cannot make one measurement look like a second of steady hover. */
-  const uint32_t echo_ms = flightData.srf05_trace.last_accepted_ms;
-  if (hover_learning_last_echo_ms != echo_ms)
-  {
-    if (hover_learning_dwell_s > 0.0 &&
-        (uint32_t)(echo_ms - hover_learning_last_echo_ms) <= TAKEOFF_MAX_ECHO_GAP_MS)
-      hover_learning_dwell_s += (uint32_t)(echo_ms - hover_learning_last_echo_ms) * 0.001;
-    else
-      hover_learning_dwell_s = dt;
-    hover_learning_last_echo_ms = echo_ms;
-  }
+  hover_learning_dwell_s = steady ? hover_learning_dwell_s + dt : 0.0;
   if (hover_learning_dwell_s < HOVER_LEARN_DWELL_S) return;
 
   const double applied = 0.25 * (Motors_Speed.front_left +
@@ -270,8 +217,6 @@ void FlightControl_RequestLanding(void)
   {
     flightData = SensorAcquisition_GetFlightData();
     if ((altitude_control_active || manual_throttle_active) &&
-        flightData.takeoff_altitude_valid &&
-        isfinite(flightData.takeoff_altitude) &&
         flightData.takeoff_altitude > LANDING_NEAR_GROUND_CM)
     {
       landing_active = 1U;
@@ -395,37 +340,6 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
     return AppError_Set(APP_ERROR_MAXIMUM_FLIGHT_ANGLE, HAL_ERROR);
   }
 
-  /* Near-ground echoes can appear/disappear before liftoff. Only confirmed
-   * liftoff engages the in-flight altitude-loss policy. Acquisition already
-   * tolerates 300 ms without an accepted echo. */
-  if (manual_throttle_active && FlightControl_HasFreshTakeoffHeight())
-    manual_height_seen = 1U;
-  if (!landing_active &&
-      (droneState.state == DRONE_STATE_FLYING || altitude_control_active ||
-       (manual_throttle_active && manual_height_seen)) &&
-      (!flightData.takeoff_altitude_valid ||
-       !isfinite(flightData.takeoff_altitude)))
-  {
-    if (!Config.disableSrf05Failsafe)
-    {
-      FlightControl_BeginLanding(APP_ERROR_ALTITUDE_UNAVAILABLE);
-    }
-    else if (altitude_control_active)
-    {
-      /* Hold the applied collective with attitude stabilization. Never feed
-       * invalid/cached altitude into the PID, or resume it on a sudden echo. */
-      current_throttle_command = 0.25 *
-          (Motors_Speed.front_left + Motors_Speed.front_right +
-           Motors_Speed.back_right + Motors_Speed.back_left);
-      altitude_control_active = 0U;
-      takeoff_recovery_active = 1U;
-      takeoff_collective_slew_active = 0U;
-      takeoff_settled_s = 0.0;
-      PID_Reset(&pid_altitude);
-      LogInformation(1001, "SRF05 failsafe disabled: altitude lost; holding collective");
-    }
-  }
-
   if (droneState.state == DRONE_STATE_TAKEOFF && !landing_active &&
       !manual_throttle_active &&
       !Config.disableSrf05Failsafe)
@@ -444,17 +358,13 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
 
   if (landing_descent_active)
   {
-    const uint8_t altitude_usable = flightData.takeoff_altitude_valid &&
-                                   isfinite(flightData.takeoff_altitude);
-    if (!altitude_usable ||
-        flightData.takeoff_altitude <= LANDING_NEAR_GROUND_CM ||
+    const uint8_t near_ground = flightData.takeoff_altitude <= LANDING_NEAR_GROUND_CM;
+    if (near_ground ||
         (uint32_t)(HAL_GetTick() - landing_started_ms) >= landing_descent_timeout_ms)
     {
-      LogInformation(1001, !altitude_usable
-          ? "LAND: altitude unavailable; finishing with gradual throttle-down"
-          : flightData.takeoff_altitude <= LANDING_NEAR_GROUND_CM
-              ? "LAND: near ground; finishing with gradual throttle-down"
-              : "LAND: descent timeout; finishing with gradual throttle-down");
+      LogInformation(1001, near_ground
+          ? "LAND: near ground; finishing with gradual throttle-down"
+          : "LAND: descent timeout; finishing with gradual throttle-down");
       FlightControl_BeginLanding(APP_ERROR_NONE);
     }
   }
@@ -511,7 +421,7 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
     }
 
     /* Final throttle-down never re-enters takeoff or altitude control, even
-     * if valid sensor readings return. Controlled LAND only lowers its target. */
+     * during the descent. Controlled LAND only lowers its target. */
     if (!landing_active && !manual_throttle_active &&
         droneState.state == DRONE_STATE_ARMED)
     {
@@ -522,89 +432,34 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
              droneState.state == DRONE_STATE_TAKEOFF &&
              !altitude_control_active)
     {
-      const uint8_t height_usable = FlightControl_HasFreshTakeoffHeight();
-      if (height_usable)
+      /* Fusion starts from the takeoff reference. Confirm a sustained rise
+       * while retaining the configured open-loop throttle ramp and timeouts. */
+      if (flightData.takeoff_altitude >= TAKEOFF_MIN_CLIMB_CM)
       {
-        takeoff_height_seen = 1U;
-      }
-      /* Intermittent near-ground echoes do not confirm liftoff. Losing them
-       * must not latch recovery and stop the initial throttle ramp. Recovery
-       * is entered above only when active altitude control loses height. */
-      const uint8_t at_target = height_usable &&
-          flightData.takeoff_altitude >= Config.takeoffAltitudeCm;
-      uint8_t rise_observed = 0U;
-      if (height_usable)
-      {
-        if (!takeoff_baseline_valid || flightData.takeoff_altitude < takeoff_baseline_cm)
-        {
-          /* A stationary far reflection can persist after TAKEOFF. Establish
-           * a post-command reference, including when the first echo is high. */
-          takeoff_baseline_cm = flightData.takeoff_altitude;
-          takeoff_baseline_valid = 1U;
-        }
-        rise_observed = flightData.takeoff_altitude >=
-            takeoff_baseline_cm + TAKEOFF_MIN_CLIMB_CM ||
-            (takeoff_recovery_active && at_target);
-        const Srf05Trace_t *trace = &flightData.srf05_trace;
-        if (rise_observed || takeoff_recovery_active)
-        {
-          /* Several control loops may reuse one accepted echo. Only new
-           * measurements may establish the 150 ms liftoff dwell. */
-          if (liftoff_confirm_echoes == 0U ||
-              liftoff_confirming_rise != rise_observed ||
-              trace->last_accepted_ms - liftoff_last_echo_ms > TAKEOFF_MAX_ECHO_GAP_MS)
-          {
-            liftoff_first_echo_ms = trace->last_accepted_ms;
-            liftoff_confirm_echoes = 1U;
-          }
-          else if (trace->last_accepted_ms != liftoff_last_echo_ms &&
-                   liftoff_confirm_echoes < TAKEOFF_CONFIRM_MIN_ECHOES)
-          {
-            liftoff_confirm_echoes++;
-          }
-          liftoff_confirming_rise = rise_observed;
-          liftoff_last_echo_ms = trace->last_accepted_ms;
-        }
-        else
-        {
-          liftoff_confirm_echoes = 0U;
-        }
+        liftoff_confirm_s += dt;
+        if (liftoff_confirm_samples < TAKEOFF_CONFIRM_MIN_SAMPLES)
+          ++liftoff_confirm_samples;
       }
       else
       {
-        liftoff_confirm_echoes = 0U;
+        liftoff_confirm_s = 0.0;
+        liftoff_confirm_samples = 0U;
       }
 
-      if (liftoff_confirm_echoes >= TAKEOFF_CONFIRM_MIN_ECHOES &&
-          (double)(liftoff_last_echo_ms - liftoff_first_echo_ms) * 0.001 >=
-              TAKEOFF_LIFTOFF_CONFIRM_S)
+      if (liftoff_confirm_samples >= TAKEOFF_CONFIRM_MIN_SAMPLES &&
+          liftoff_confirm_s >= TAKEOFF_LIFTOFF_CONFIRM_S)
       {
-        takeoff_recovery_active = 0U;
-        if (rise_observed)
-        {
-          altitude_control_active = 1U;
-          altitude_target_cm = fmin(flightData.takeoff_altitude,
-                                    Config.takeoffAltitudeCm);
-          takeoff_collective_slew_active =
-              flightData.takeoff_altitude > Config.takeoffAltitudeCm;
-          /* Seed from applied collective, including any mixer limiting. */
-          current_throttle_command = 0.25 *
-              (Motors_Speed.front_left + Motors_Speed.front_right +
-               Motors_Speed.back_right + Motors_Speed.back_left);
-          hover_throttle_estimate = current_throttle_command;
-          LogInformation(1001, "Liftoff confirmed: beginning controlled climb");
-          /* Below the goal the initial error is zero. Above it, correct toward
-           * the real goal with a bounded collective change, never a higher goal. */
-        }
-        else
-        {
-          /* Consistent echoes returned near the baseline. Resume the bounded
-           * ramp only after fresh confirmation, not on one cached recovery. */
-          liftoff_confirm_echoes = 0U;
-          LogInformation(1001, "Takeoff height recovered: bounded throttle ramp resumed");
-        }
+        altitude_control_active = 1U;
+        altitude_target_cm = fmin(flightData.takeoff_altitude, Config.takeoffAltitudeCm);
+        takeoff_collective_slew_active = flightData.takeoff_altitude > Config.takeoffAltitudeCm;
+        /* Seed the climb from the collective already applied by the mixer. */
+        current_throttle_command = 0.25 *
+            (Motors_Speed.front_left + Motors_Speed.front_right +
+             Motors_Speed.back_right + Motors_Speed.back_left);
+        hover_throttle_estimate = current_throttle_command;
+        LogInformation(1001, "Liftoff confirmed: beginning controlled climb");
       }
-      else if (liftoff_confirm_echoes == 0U && !at_target && !takeoff_recovery_active)
+      else if (liftoff_confirm_samples == 0U)
       {
         current_throttle_command = FlightControl_SlewValue(
             current_throttle_command,
@@ -614,24 +469,16 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
     }
     else if (altitude_control_active)
     {
-      const double previous_target_cm = altitude_target_cm;
       altitude_target_cm = FlightControl_SlewValue(
           altitude_target_cm,
           landing_descent_active ? LANDING_NEAR_GROUND_CM : Config.takeoffAltitudeCm,
           (landing_descent_active ? LANDING_DESCENT_RATE_CM_S : TAKEOFF_CLIMB_RATE_CM_S) * dt);
-      /* D should damp measured vertical motion, not the moving target. */
-      if (pid_altitude.previous_error_valid)
-      {
-        pid_altitude.previous_error += altitude_target_cm - previous_target_cm;
-      }
-      /* Hold the measured liftoff baseline through the climb. Height feedback
-       * supplies the climb/braking correction; steady flight refines the base. */
     }
 
     if (altitude_control_active)
     {
-      altitude_modifier = PID_Calculate(
-          &pid_altitude, altitude_target_cm - flightData.takeoff_altitude,
+      altitude_modifier = PID_CalculateWithRate(&pid_altitude,
+          altitude_target_cm - flightData.takeoff_altitude, flightData.Vz * 100.0,
           dt, takeoff_collective_slew_active ? PID_INTEGRAL_HOLD : 1U);
 
       if (droneState.state == DRONE_STATE_TAKEOFF && !landing_active)
@@ -640,9 +487,7 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
             altitude_target_cm == Config.takeoffAltitudeCm &&
             fabs(flightData.takeoff_altitude - Config.takeoffAltitudeCm) <=
                 TAKEOFF_SETTLE_TOLERANCE_CM &&
-            (!flightData.Vz_valid ||
-             (isfinite(flightData.Vz) &&
-              fabs(flightData.Vz) <= TAKEOFF_SETTLE_SPEED_MS));
+            fabs(flightData.Vz) <= TAKEOFF_SETTLE_SPEED_MS;
         takeoff_settled_s = near_target ? takeoff_settled_s + dt : 0.0;
       }
     }

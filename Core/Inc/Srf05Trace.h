@@ -30,7 +30,7 @@ typedef struct
   uint8_t valid;
   uint8_t flags;
   uint8_t result;
-  uint8_t filter_result; /* VelocityEstimatorSrf05Result_t for last_echo_ms. */
+  uint8_t filter_result; /* AltitudeFusionDecision_t for last_echo_ms in format 11. */
 } Srf05Trace_t;
 
 _Static_assert(sizeof(Srf05Trace_t) == SRF05_TRACE_SIZE, "SRF05 trace layout changed");

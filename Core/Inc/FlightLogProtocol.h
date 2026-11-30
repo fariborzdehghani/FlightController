@@ -11,7 +11,9 @@
 /* Transport version stays 1. The opaque downloaded blob has its own version;
  * format 4 is compact; format 5 adds IMU trace; format 6 adds SRF05 freshness;
  * format 7 adds raw SRF05 distance/filter result; formats 8 and 9 add BMP280
- * relative height to full and compact recordings, respectively. */
+ * relative height to full and compact recordings, respectively.
+ * Full format 10 appends shadow fusion diagnostics; format 11 records
+ * fusion as the controller's estimator. */
 #define FLIGHT_LOG_BEGIN 1u
 #define FLIGHT_LOG_READ 2u
 #define FLIGHT_LOG_END 3u

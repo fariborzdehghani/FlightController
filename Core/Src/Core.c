@@ -13,7 +13,6 @@
 #include "SensorAcquisition.h"
 #include "SensorConfig.h"
 #include "Tools.h"
-#include "VelocityEstimator.h"
 #include "srf05.h"
 #include "stm32f4xx_hal.h"
 #include "stm32f4xx_hal_uart.h"
@@ -319,10 +318,10 @@ void Core_loop(void)
 
   if (hardware_ready)
   {
-    VelocityEstimator_SetSrf05ReacquisitionAllowed(
-        FlightControl_IsLanding() || FlightControl_IsAcquiringTakeoffHeight());
+    const uint8_t allow_reacquisition =
+        FlightControl_IsLanding() || FlightControl_IsAcquiringTakeoffHeight();
     const SensorAcquisitionResult_t sensor_result =
-        SensorAcquisition_Update(dt);
+        SensorAcquisition_Update(allow_reacquisition);
     flightData = SensorAcquisition_GetFlightData();
     if (AppError_SetSensorAcquisitionResult(sensor_result) != HAL_OK)
     {
@@ -636,7 +635,7 @@ void HandlePackage(const uint8_t *data, uint8_t length)
         break;
       }
 
-      if (SENSOR_MPU6050_ENABLED && SENSOR_SRF05_ENABLED)
+      if (SENSOR_MPU6050_ENABLED && (SENSOR_SRF05_ENABLED || SENSOR_BMP280_ENABLED))
       {
         FlightControl_BeginTakeoff();
         last_update_time = HAL_GetTick();
@@ -648,7 +647,7 @@ void HandlePackage(const uint8_t *data, uint8_t length)
       }
       else
       {
-        LogError(2002, "TAKEOFF requires MPU6050 and SRF05");
+        LogError(2002, "TAKEOFF requires MPU6050 and a height sensor");
       }
       break;
     }
@@ -686,6 +685,7 @@ void HandlePackage(const uint8_t *data, uint8_t length)
       Logger_SetBmp280Reference();
       droneState.state = DRONE_STATE_ARMED;
       const uint32_t armed_time = HAL_GetTick();
+      SensorAcquisition_ArmAltitudeFusion(armed_time);
       last_command_time = armed_time;
       last_update_time = armed_time;
       LogInformation(1001, "DRONE ARMED: motors at configured arm throttle");

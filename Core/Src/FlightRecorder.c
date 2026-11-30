@@ -8,6 +8,10 @@ _Static_assert(sizeof(FlightRecorderRecord_t) == FLIGHT_RECORDER_RECORD_SIZE,
                "Log record wire layout changed");
 _Static_assert(offsetof(FlightRecorderRecord_t, bmp280_relative_cm) == 208u,
                "BMP280 height wire offset changed");
+_Static_assert(offsetof(FlightRecorderRecord_t, altitude_fusion) == 212u &&
+               sizeof(AltitudeFusionTrace_t) == 28u &&
+               offsetof(AltitudeFusionTrace_t, status) == 24u,
+               "Altitude fusion trace wire layout changed");
 /* Retain the sample RAM budget as fields are added. */
 _Static_assert(FLIGHT_RECORDER_CAPACITY * FLIGHT_RECORDER_RECORD_SIZE <= 104u * 1024u,
                "Recorder exceeds the 104 KB sample budget");

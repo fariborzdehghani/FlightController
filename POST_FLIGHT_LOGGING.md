@@ -182,9 +182,8 @@ Loop timing continues accumulating, but the downloaded average/count remain froz
 for that transfer. A fresh download captures the updated average/count.
 
 The recorder starts on an **accepted TAKEOFF** and samples at most once per
-10 ms. It keeps the latest 502 records, about 5.02 seconds at 100 Hz or
-7.53 seconds with the observed 15 ms control-loop period. Sampling follows
-actual control updates rather than a new timer interrupt.
+10 ms. It retains 443 records, about 4.43 seconds at 100 Hz or 6.65 seconds
+at a 15 ms control-loop period. Sampling follows actual control updates.
 Longer tests overwrite the oldest records, and the download reports the
 number overwritten. A forced first and final event preserve short attempts,
 even those shorter than one sample interval. Manual DISARM, hard faults, and ordinary control-link stops freeze the
@@ -289,11 +288,13 @@ the flight loop, allowing the LED, UART and watchdog to keep running. Motors
 are always stopped before log-transfer or final checksum work.
 
 The default blob is **format 9** (compact PID log). Full-precision downloads use
-**format 8**. The 64-byte packet transport remains version **1** on all three
-projects. The desktop can open recordings in formats 1 through 9.
-Blob layout: 64-byte header, 64-byte frozen configuration snapshot,
-chronological 52-byte compact or 212-byte full records, then chronological 104-byte messages, all
-little-endian. Stop reason 4 means a disarmed diagnostic snapshot; only this
+**format 11** for active altitude fusion. Format 10 was used for shadow
+fusion. The 64-byte packet transport remains version **1** on all three
+projects. The desktop can open recordings in formats 1 through 11.
+
+The blob begins with a 64-byte header and 64-byte frozen configuration snapshot,
+followed by chronological 52-byte compact, 212-byte format-8, or 240-byte
+format-10 or format-11 records, and then chronological 104-byte messages, all little-endian. Stop reason 4 means a disarmed diagnostic snapshot; only this
 kind may contain configuration byte 0 equal to zero (not yet configured).
 In the log snapshot only,
 configuration byte 44 stores effective hover throttle × 2 (the current/last
@@ -346,7 +347,29 @@ distance and using the spare trace byte for the specific filter result.
 Format 8 appends a float32 BMP280 relative height in centimetres at byte 208.
 Format 9 appends a signed int16 equivalent with 1 cm resolution at byte 50 in
 the format-4 record. The missing-value encodings are NaN in format 8 and
--32768 in format 9. Formats 8 and 9 retain at most 502 samples.
+-32768 in format 9. Formats 10 and 11 preserve the 212-byte format-8
+layout and append the fusion trace. In format 11, the altitude and vertical
+speed in the main record come from the controller's fusion estimator, and
+the SRF05 filter result at offset 207 reports the fusion decision.
+
+| Record offset | Type | Field |
+| --- | --- | --- |
+| 212 | float32 | Fusion height in cm |
+| 216 | float32 | Fusion vertical speed in m/s |
+| 220 | float32 | Fusion height standard deviation in cm |
+| 224 | float32 | Fusion vertical speed standard deviation in m/s |
+| 228 | float32 | BMP280 input relative to the fusion reference, in cm (NaN when unavailable) |
+| 232 | uint32 | Scheduled BMP280 read in boot milliseconds |
+| 236 | uint8 | Fusion status (uninitialized, acquiring, tracking, degraded, invalid) |
+| 237–238 | uint8 each | Latest fusion SRF05 and BMP280 decisions (0 no sample, 1 accepted, 2 confirming, 3 invalid input, 4 invalid time, 5 innovation rejected, 6 invalid state, 7 sonar tilt or attitude rejected in format 11) |
+| 239 | uint8 | Flags (1 IMU used, 2 offset calibrated, 4 controller altitude published in direct-fusion builds) |
+
+The original altitude-availability bit still records whether an altitude was
+available in the attempt. The format-11 `altitude_fresh` field identifies
+published altitude in direct-fusion builds. Earlier recordings used it for
+the previous controller's validity decision. The fusion status independently
+describes estimator quality. See [Altitude fusion](ALTITUDE_FUSION.md)
+for replay and calibration.
 
 Format 4 replaces the float payload with 21 signed little-endian int16 values:
 
@@ -365,7 +388,7 @@ Full floats remain in the onboard ring. Encoding and representability checks
 run only during a disarmed BEGIN, so sampling rate and flight-loop work are
 unchanged. If any ordinary compact field is nonfinite or its scaled value is
 outside -32767..32767, or the finite BMP280 reading is out of that range, the
-entire transfer automatically uses format 8 with
+entire transfer automatically uses the full format with
 header flag bit 1 set. Nothing is clipped. Explicit full downloads clear that
 flag. A retried BEGIN for the same active transfer keeps its original profile,
 bytes and checksum even if byte 3 changes.
@@ -373,6 +396,7 @@ bytes and checksum even if byte 3 changes.
 The desktop defaults to **Compact PID log**; **Full precision + sensor traces** can
 download the same onboard flight again with the IMU and SRF05 traces, yaw,
 yaw-rate PID and altitude PID channels. Both profiles include BMP280 height.
+Fusion diagnostics are carried in full-precision downloads and full-precision serial frames.
 Those eight channels are absent from compact downloads and decode as unavailable
 (NaN), never zero. The compact 3D view uses a fixed heading and labels it as such.
 All messages, stop information, flags and configuration bytes are preserved.
@@ -582,7 +606,7 @@ then follows the existing disarm/configuration process.
 This is a bounded throttle fallback, not measured vertical-speed or touchdown
 control: it cannot guarantee a soft landing without usable height feedback. The
 rate needs restrained, low-height validation on this aircraft before free flight.
-A long descent can overwrite early samples in the 502-record ring;
+A long descent can overwrite early samples in the recorder ring;
 start/end ticks and diagnostic messages still describe the full attempt.
 
 ## Echo-based altitude tracking and takeoff handover (2026-10-24)

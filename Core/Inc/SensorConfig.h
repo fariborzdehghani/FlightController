@@ -23,6 +23,15 @@
 #define SENSOR_BMP280_ENABLED 1u
 #endif
 
+/* Define ALTITUDE_FUSION_SONAR_OFFSET_M only after measuring the height of the
+ * sonar face above the takeoff surface. The 8 cm reporting threshold is separate. */
+#ifdef ALTITUDE_FUSION_SONAR_OFFSET_M
+#define ALTITUDE_FUSION_OFFSET_CALIBRATED 1
+#else
+#define ALTITUDE_FUSION_OFFSET_CALIBRATED 0
+#define ALTITUDE_FUSION_SONAR_OFFSET_M 0.0f
+#endif
+
 /* Fixed accelerometer full scale: +/-8 g (AFS_SEL=2).
  * Keep the register setting, raw conversion and recorded range together.
  * This measurement range is separate from the filter's 0.8-1.2 g gate.

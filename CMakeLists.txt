@@ -54,7 +54,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Modules/Src/AppError.c
     Core/Modules/Src/CoreHelpers.c
     Core/Modules/Src/SensorAcquisition.c
-    Core/Modules/Src/VelocityEstimator.c
+    Core/Modules/Src/AltitudeFusion.c
     Core/Src/MPU6050.c
     Core/Src/MotorControl.c
     Core/Src/sx127x.c
@@ -66,6 +66,11 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/FlightRecorder.c
     Core/Src/Calibration.c
 )
+
+if(DEFINED ALTITUDE_FUSION_SONAR_OFFSET_M)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
+        ALTITUDE_FUSION_SONAR_OFFSET_M=${ALTITUDE_FUSION_SONAR_OFFSET_M})
+endif()
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
@@ -80,12 +85,16 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
 # Identify the estimator sources in downloaded traces, including uncommitted
 # edits. Filter overrides are recorded separately in the log header.
 set(imu_source_hashes "")
-foreach(imu_source Core/Src/MPU6050.c Core/Inc/MPU6050.h
-                   Core/Inc/AttitudeTrace.h Core/Inc/SensorConfig.h)
+set(estimator_sources Core/Src/MPU6050.c Core/Inc/MPU6050.h
+                      Core/Inc/AttitudeTrace.h Core/Inc/SensorConfig.h
+                      Core/Modules/Inc/AltitudeFusion.h Core/Modules/Src/AltitudeFusion.c
+                      Core/Modules/Src/SensorAcquisition.c)
+foreach(imu_source IN LISTS estimator_sources)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${imu_source}")
     file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${imu_source}" imu_source_hash)
     string(APPEND imu_source_hashes "${imu_source_hash}")
 endforeach()
+string(APPEND imu_source_hashes "sonar_offset=${ALTITUDE_FUSION_SONAR_OFFSET_M}")
 string(SHA256 imu_signature "${imu_source_hashes}")
 string(SUBSTRING "${imu_signature}" 0 8 imu_signature)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE

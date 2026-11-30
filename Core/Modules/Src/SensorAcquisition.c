@@ -5,16 +5,17 @@
 #include "QMC5883.h"
 #include "SensorConfig.h"
 #include "Tools.h"
-#include "VelocityEstimator.h"
 #include "srf05.h"
 #include <math.h>
 
 #define SENSOR_ACQUISITION_SRF05_SAMPLE_MS 50U
-#define SENSOR_ACQUISITION_SRF05_MAX_GAP_MS 300U
 #define SENSOR_ACQUISITION_YAW_STABLE_THRESHOLD_DEG 1.0
 #define SENSOR_ACQUISITION_YAW_STABLE_SAMPLES 5U
 #define SENSOR_ACQUISITION_YAW_TIMEOUT_MS 2000U
 #define SENSOR_ACQUISITION_PI 3.14159265358979323846
+#define GYRO_Z_BIAS_STATIONARY_DPS 1.5
+#define GYRO_Z_BIAS_ALPHA 0.01
+#define GYRO_Z_BIAS_MIN_SAMPLES 5U
 
 static FlightData_t sensor_data;
 static uint8_t sensor_acquisition_ready;
@@ -22,10 +23,87 @@ static uint8_t bmp280_unavailable_reported;
 
 static uint8_t srf05_measurement_pending;
 static uint8_t flight_height_enabled;
-static uint8_t srf05_have_success;
-static uint8_t srf05_unavailable_reported;
+static double gyro_z_bias_dps;
+static uint8_t gyro_z_stationary_samples;
+static bool gyro_z_bias_initialized;
 static uint32_t last_srf05_attempt_ms;
-static uint32_t last_srf05_success_ms;
+static AltitudeFusion_t altitude_fusion;
+static AltitudeFusionImu_t fusion_imu;
+static uint32_t last_fusion_bmp_ms;
+static bool fusion_bmp_sampled;
+
+void SensorAcquisition_ArmAltitudeFusion(uint32_t now_ms)
+{
+  /* Handle another ARM immediately after DISARM, before acquisition ran. */
+  if (altitude_fusion.armed)
+  {
+    AltitudeFusion_Reset(&altitude_fusion);
+    fusion_bmp_sampled = false;
+  }
+  AltitudeFusion_Arm(&altitude_fusion, now_ms, ALTITUDE_FUSION_SONAR_OFFSET_M,
+                     ALTITUDE_FUSION_OFFSET_CALIBRATED);
+}
+
+AltitudeFusionEstimate_t SensorAcquisition_GetAltitudeFusion(void)
+{
+  return AltitudeFusion_GetEstimate(&altitude_fusion, true);
+}
+
+static void SensorAcquisition_UpdateAltitudeFusion(uint32_t now_ms)
+{
+  const bool motors_active = droneState.state == DRONE_STATE_ARMED ||
+      droneState.state == DRONE_STATE_TAKEOFF || droneState.state == DRONE_STATE_FLYING;
+  if (altitude_fusion.armed && !motors_active)
+  {
+    AltitudeFusion_Reset(&altitude_fusion);
+    fusion_bmp_sampled = false;
+  }
+  if (motors_active)
+    AltitudeFusion_Predict(&altitude_fusion, now_ms, SENSOR_MPU6050_ENABLED ? &fusion_imu : NULL);
+  else if (SENSOR_MPU6050_ENABLED)
+    AltitudeFusion_PreflightImu(&altitude_fusion, &fusion_imu);
+}
+
+static AltitudeFusionDecision_t SensorAcquisition_FuseSonar(
+    float distance_cm, uint32_t sample_ms, uint8_t allow_reacquisition)
+{
+  if (!flight_height_enabled) return ALTITUDE_FUSION_NO_SAMPLE;
+
+  float tilt_scale = 1.0f;
+  if (SENSOR_MPU6050_ENABLED)
+  {
+    const uint32_t attitude_ms = fusion_imu.timestamp_ms;
+    /* The read can come just before or just after the captured echo. */
+    const bool timely = (attitude_ms - sample_ms <= 40U) || (sample_ms - attitude_ms <= 40U);
+    tilt_scale = fusion_imu.valid && timely
+        ? (float)(cos(sensor_data.pitch_rad) * cos(sensor_data.roll_rad)) : NAN;
+  }
+  if (sample_ms != altitude_fusion.last_prediction_ms &&
+      sample_ms - altitude_fusion.last_prediction_ms <= INT32_MAX)
+    AltitudeFusion_Predict(&altitude_fusion, HAL_GetTick(),
+                            SENSOR_MPU6050_ENABLED ? &fusion_imu : NULL);
+
+  return AltitudeFusion_CorrectSonar(&altitude_fusion, distance_cm * 0.01f,
+                                      tilt_scale, sample_ms, allow_reacquisition);
+}
+
+static void SensorAcquisition_FuseBmp(float altitude_m, uint32_t read_ms)
+{
+  /* BMP280 normal mode has no conversion identity in this read path. Take
+   * one observation per 100 ms, including independent equal readings. */
+  if (fusion_bmp_sampled && read_ms - last_fusion_bmp_ms < ALTITUDE_FUSION_BMP_INTERVAL_MS)
+    return;
+  fusion_bmp_sampled = true;
+  last_fusion_bmp_ms = read_ms;
+  if (altitude_fusion.flying)
+  {
+    AltitudeFusion_Predict(&altitude_fusion, read_ms, NULL);
+    AltitudeFusion_CorrectBmp(&altitude_fusion, altitude_m, read_ms);
+  }
+  else if (!altitude_fusion.armed &&
+           (!SENSOR_MPU6050_ENABLED || (fusion_imu.valid && fusion_imu.stationary)))
+    AltitudeFusion_PreflightBmp(&altitude_fusion, altitude_m, read_ms);
+}
 
 static SensorAcquisitionResult_t SensorAcquisition_Result(
     SensorAcquisitionError_t error, HAL_StatusTypeDef hal_status)
@@ -35,59 +113,62 @@ static SensorAcquisitionResult_t SensorAcquisition_Result(
   return result;
 }
 
-static void SensorAcquisition_ApplyVelocityEstimate(void)
+static void SensorAcquisition_PublishAltitude(void)
 {
-  const VelocityEstimatorEstimate_t estimate =
-      VelocityEstimator_GetEstimate();
-  sensor_data.Vz = estimate.vertical_velocity_ms;
-  sensor_data.Vz_valid = estimate.vertical_velocity_valid;
-  sensor_data.takeoff_altitude_valid = estimate.srf05_altitude_valid;
-  if (estimate.srf05_altitude_valid)
-  {
-    sensor_data.takeoff_altitude = estimate.srf05_altitude_cm;
-    sensor_data.takeoff_altitude_available = 1U;
-  }
-  /* A stale estimate leaves the last valid reported height in place. */
+  if (!flight_height_enabled) return;
+  AltitudeFusion_ReadMotion(&altitude_fusion, &sensor_data.takeoff_altitude, &sensor_data.Vz);
+  sensor_data.takeoff_altitude_available = 1U;
+  sensor_data.Vz_valid = 1U;
 }
 
 static void SensorAcquisition_ResetSrf05(void)
 {
   srf05_measurement_pending = 0U;
-  srf05_have_success = 0U;
-  srf05_unavailable_reported = 0U;
   last_srf05_attempt_ms = 0U;
-  last_srf05_success_ms = 0U;
   sensor_data.srf05_trace = (Srf05Trace_t){0};
-  sensor_data.takeoff_altitude = 0.0;
-  sensor_data.takeoff_altitude_available = 0U;
 }
 
 void SensorAcquisition_SetFlightHeightEnabled(uint8_t enabled)
 {
-  if (!SENSOR_SRF05_ENABLED || flight_height_enabled == enabled) return;
+  if (flight_height_enabled == enabled) return;
   flight_height_enabled = enabled;
-  /* A pulse triggered on the ground may finish after the TAKEOFF command. */
-  SRF05_CancelMeasurement();
-  SensorAcquisition_ResetSrf05();
-  sensor_data.srf05_trace.valid = sensor_acquisition_ready;
-  VelocityEstimator_ResetSrf05Filter();
-  SensorAcquisition_ApplyVelocityEstimate();
+  if (enabled) AltitudeFusion_BeginFlight(&altitude_fusion, HAL_GetTick());
+
+  if (SENSOR_SRF05_ENABLED)
+  {
+    /* A pulse triggered on the ground may finish after the TAKEOFF command. */
+    SRF05_CancelMeasurement();
+    SensorAcquisition_ResetSrf05();
+    sensor_data.srf05_trace.valid = sensor_acquisition_ready;
+  }
+  sensor_data.takeoff_altitude = 0.0;
+  sensor_data.takeoff_altitude_available = 0U;
+  sensor_data.Vz = 0.0;
+  sensor_data.Vz_valid = 0U;
 }
 
-static void SensorAcquisition_UpdateSrf05Availability(uint32_t now_ms)
+/* Keep the prior residual gyro-Z bias correction for yaw damping. */
+static double SensorAcquisition_CorrectGyroZ(double raw_gyro_z_dps)
 {
-  /* Below the usable range, waiting for the first echo is expected. */
-  if (!srf05_have_success ||
-      now_ms - last_srf05_success_ms <= SENSOR_ACQUISITION_SRF05_MAX_GAP_MS)
+  if (fabs(raw_gyro_z_dps) < GYRO_Z_BIAS_STATIONARY_DPS)
   {
-    return;
-  }
+    if (gyro_z_stationary_samples < GYRO_Z_BIAS_MIN_SAMPLES)
+      ++gyro_z_stationary_samples;
 
-  VelocityEstimator_HandleSrf05Timeout();
-  SensorAcquisition_ApplyVelocityEstimate();
-  srf05_have_success = 0U;
-  LogError(2006, "SRF05 unavailable: holding last reported altitude; Vz disabled");
-  srf05_unavailable_reported = 1U;
+    if (!gyro_z_bias_initialized)
+    {
+      gyro_z_bias_dps += (raw_gyro_z_dps - gyro_z_bias_dps) / gyro_z_stationary_samples;
+      gyro_z_bias_initialized = gyro_z_stationary_samples >= GYRO_Z_BIAS_MIN_SAMPLES;
+    }
+    else
+      gyro_z_bias_dps += GYRO_Z_BIAS_ALPHA * (raw_gyro_z_dps - gyro_z_bias_dps);
+  }
+  else
+  {
+    if (!gyro_z_bias_initialized) gyro_z_bias_dps = 0.0;
+    gyro_z_stationary_samples = 0U;
+  }
+  return gyro_z_bias_initialized ? raw_gyro_z_dps - gyro_z_bias_dps : raw_gyro_z_dps;
 }
 
 static SensorAcquisitionResult_t SensorAcquisition_UpdateAttitude(void)
@@ -108,19 +189,19 @@ static SensorAcquisitionResult_t SensorAcquisition_UpdateAttitude(void)
     sensor_data.roll_rate_dps = mpu_data.Gy;
     sensor_data.pitch_rate_dps = mpu_data.Gx;
     sensor_data.attitude_trace = mpu_data.attitude_trace;
-    sensor_data.Gz =
-        VelocityEstimator_CorrectGyroZ(mpu_data.Gz);
-
-    const VelocityEstimatorImuSample_t imu_sample = {
-        .mpu_angle_x_deg = mpu_data.KalmanAngleX,
-        .mpu_angle_y_deg = mpu_data.KalmanAngleY,
-        .acceleration_x_ms2 = mpu_data.Ax_ms,
-        .acceleration_y_ms2 = mpu_data.Ay_ms,
-        .acceleration_z_ms2 = mpu_data.Az_ms,
-        .gyro_x_dps = mpu_data.Gx,
-        .gyro_y_dps = mpu_data.Gy,
-        .gyro_z_dps = mpu_data.Gz};
-    VelocityEstimator_UpdateImu(&imu_sample);
+    sensor_data.Gz = SensorAcquisition_CorrectGyroZ(mpu_data.Gz);
+    const AttitudeTrace_t *trace = &mpu_data.attitude_trace;
+    const float accel_norm_g2 = trace->accel_x_g * trace->accel_x_g +
+        trace->accel_y_g * trace->accel_y_g + trace->accel_z_g * trace->accel_z_g;
+    fusion_imu = (AltitudeFusionImu_t){
+        .timestamp_ms = trace->timestamp_ms, .sequence = trace->sequence,
+        .pitch_deg = (float)mpu_data.KalmanAngleX, .roll_deg = (float)mpu_data.KalmanAngleY,
+        .ax_ms2 = (float)mpu_data.Ax_ms, .ay_ms2 = (float)mpu_data.Ay_ms,
+        .az_ms2 = (float)mpu_data.Az_ms,
+        .valid = trace->valid && !(trace->timing_flags &
+            (ATTITUDE_TRACE_ACCEL_CLIPPED | ATTITUDE_TRACE_GYRO_CLIPPED)),
+        .stationary = accel_norm_g2 >= 0.85f * 0.85f && accel_norm_g2 <= 1.15f * 1.15f &&
+            fabs(mpu_data.Gx) <= 3.0 && fabs(mpu_data.Gy) <= 3.0 && fabs(mpu_data.Gz) <= 3.0};
   }
   else
   {
@@ -229,12 +310,15 @@ void SensorAcquisition_Init(void)
   sensor_data.Vz_valid = 0U;
   sensor_data.fly_altitude = 0.0;
   sensor_data.takeoff_altitude = 0.0;
-  sensor_data.takeoff_altitude_valid = 0U;
   sensor_data.takeoff_altitude_available = 0U;
   sensor_data.attitude_trace = (AttitudeTrace_t){0};
 
-  VelocityEstimator_Init();
-  SensorAcquisition_ApplyVelocityEstimate();
+  AltitudeFusion_Reset(&altitude_fusion);
+  fusion_imu = (AltitudeFusionImu_t){0};
+  fusion_bmp_sampled = false;
+  gyro_z_bias_dps = 0.0;
+  gyro_z_stationary_samples = 0U;
+  gyro_z_bias_initialized = false;
 
   if (SENSOR_SRF05_ENABLED)
   {
@@ -261,7 +345,7 @@ SensorAcquisitionResult_t SensorAcquisition_Start(void)
     }
 
     for (uint8_t sample = 0U;
-         sample < VELOCITY_ESTIMATOR_ACCEL_BIAS_SAMPLE_COUNT; sample++)
+         sample < ALTITUDE_FUSION_IMU_BIAS_SAMPLE_COUNT; sample++)
     {
       const SensorAcquisitionResult_t result =
           SensorAcquisition_UpdateAttitude();
@@ -269,6 +353,7 @@ SensorAcquisitionResult_t SensorAcquisition_Start(void)
       {
         return result;
       }
+      AltitudeFusion_PreflightImu(&altitude_fusion, &fusion_imu);
       HAL_Delay(5U);
     }
   }
@@ -295,7 +380,7 @@ SensorAcquisitionResult_t SensorAcquisition_Start(void)
   return SensorAcquisition_Result(SENSOR_ACQUISITION_ERROR_NONE, HAL_OK);
 }
 
-SensorAcquisitionResult_t SensorAcquisition_Update(double dt)
+SensorAcquisitionResult_t SensorAcquisition_Update(uint8_t allow_sonar_reacquisition)
 {
   if (!sensor_acquisition_ready)
   {
@@ -309,9 +394,7 @@ SensorAcquisitionResult_t SensorAcquisition_Update(double dt)
     return result;
   }
 
-  const uint32_t now_ms = HAL_GetTick();
-  VelocityEstimator_Predict(dt, now_ms);
-  SensorAcquisition_ApplyVelocityEstimate();
+  SensorAcquisition_UpdateAltitudeFusion(HAL_GetTick());
 
   if (SENSOR_SRF05_ENABLED)
   {
@@ -327,31 +410,18 @@ SensorAcquisitionResult_t SensorAcquisition_Update(double dt)
         sensor_data.srf05_trace.last_echo_ms = sample_time_ms;
         sensor_data.srf05_trace.raw_distance_cm = takeoff_altitude_cm;
         sensor_data.srf05_trace.flags |= SRF05_TRACE_HAVE_ECHO;
-        const VelocityEstimatorSrf05Result_t measurement_result = flight_height_enabled
-            ? VelocityEstimator_CorrectSrf05Altitude(
-                  (double)takeoff_altitude_cm * 0.01, sample_time_ms)
-            : VELOCITY_ESTIMATOR_SRF05_REJECTED;
-        SensorAcquisition_ApplyVelocityEstimate();
-        sensor_data.srf05_trace.filter_result = (uint8_t)measurement_result;
+        const AltitudeFusionDecision_t decision =
+            SensorAcquisition_FuseSonar(takeoff_altitude_cm, sample_time_ms, allow_sonar_reacquisition);
+        sensor_data.srf05_trace.filter_result = (uint8_t)decision;
         sensor_data.srf05_trace.result =
-            measurement_result == VELOCITY_ESTIMATOR_SRF05_ACCEPTED
-                ? SRF05_TRACE_ACCEPTED
-                : measurement_result == VELOCITY_ESTIMATOR_SRF05_TILT_REJECTED
-                    ? SRF05_TRACE_TILT_REJECTED : SRF05_TRACE_REJECTED;
+            decision == ALTITUDE_FUSION_ACCEPTED ? SRF05_TRACE_ACCEPTED :
+            decision == ALTITUDE_FUSION_REJECTED_TILT ? SRF05_TRACE_TILT_REJECTED :
+            decision == ALTITUDE_FUSION_NO_SAMPLE ? SRF05_TRACE_WAITING : SRF05_TRACE_REJECTED;
 
-        if (measurement_result == VELOCITY_ESTIMATOR_SRF05_ACCEPTED)
+        if (decision == ALTITUDE_FUSION_ACCEPTED)
         {
-          srf05_have_success = 1U;
-          last_srf05_success_ms = sample_time_ms;
           sensor_data.srf05_trace.last_accepted_ms = sample_time_ms;
           sensor_data.srf05_trace.flags |= SRF05_TRACE_HAVE_ACCEPTED;
-          if (srf05_unavailable_reported)
-          {
-            LogInformation(
-                1003,
-                "SRF05 recovered: altitude measurements accepted");
-            srf05_unavailable_reported = 0U;
-          }
         }
       }
       else if (read_status != HAL_BUSY)
@@ -377,12 +447,6 @@ SensorAcquisitionResult_t SensorAcquisition_Update(double dt)
         sensor_data.srf05_trace.result = SRF05_TRACE_START_ERROR;
       }
     }
-    SensorAcquisition_UpdateSrf05Availability(srf05_now_ms);
-  }
-  else
-  {
-    sensor_data.takeoff_altitude = 0.0;
-    sensor_data.takeoff_altitude_valid = 0U;
   }
 
   if (SENSOR_BMP280_ENABLED)
@@ -407,18 +471,17 @@ SensorAcquisitionResult_t SensorAcquisition_Update(double dt)
         LogInformation(1003, "BMP280 recovered: barometer altitude available");
         bmp280_unavailable_reported = 0U;
       }
-      if (!SENSOR_SRF05_ENABLED)
-      {
-        VelocityEstimator_CorrectBmp280Altitude(
-            (double)barometer_altitude_m, now_ms);
-        SensorAcquisition_ApplyVelocityEstimate();
-      }
     }
+    SensorAcquisition_FuseBmp((float)sensor_data.fly_altitude, HAL_GetTick());
   }
   else
   {
     sensor_data.fly_altitude = 0.0;
   }
+
+  /* Publish the fused state after prediction and the sensor corrections. */
+  AltitudeFusion_Predict(&altitude_fusion, HAL_GetTick(), NULL);
+  SensorAcquisition_PublishAltitude();
 
   return SensorAcquisition_Result(SENSOR_ACQUISITION_ERROR_NONE, HAL_OK);
 }
@@ -426,14 +489,12 @@ SensorAcquisitionResult_t SensorAcquisition_Update(double dt)
 void SensorAcquisition_Stop(void)
 {
   sensor_acquisition_ready = 0U;
-  flight_height_enabled = 0U;
-  if (SENSOR_SRF05_ENABLED)
-  {
+  SensorAcquisition_SetFlightHeightEnabled(0U);
+  if (SENSOR_SRF05_ENABLED && srf05_measurement_pending)
     SRF05_CancelMeasurement();
-    SensorAcquisition_ResetSrf05();
-  }
-  VelocityEstimator_ResetVertical();
-  SensorAcquisition_ApplyVelocityEstimate();
+  SensorAcquisition_ResetSrf05();
+  AltitudeFusion_Reset(&altitude_fusion);
+  fusion_bmp_sampled = false;
 }
 
 uint8_t SensorAcquisition_IsReady(void)
