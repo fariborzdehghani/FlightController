@@ -522,11 +522,11 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
     }
 
     // X-frame mixer: M1=front-left, M2=front-right,
-    // M3=back-right, M4=back-left.
-    m1_pid = pitch_modifier + roll_modifier - Gz_modifier;
-    m2_pid = pitch_modifier - roll_modifier + Gz_modifier;
-    m3_pid = -pitch_modifier - roll_modifier - Gz_modifier;
-    m4_pid = -pitch_modifier + roll_modifier + Gz_modifier;
+    // M3=back-right, M4=back-left. Reverse yaw correction at the motor mixer.
+    m1_pid = pitch_modifier + roll_modifier + Gz_modifier;
+    m2_pid = pitch_modifier - roll_modifier - Gz_modifier;
+    m3_pid = -pitch_modifier - roll_modifier + Gz_modifier;
+    m4_pid = -pitch_modifier + roll_modifier - Gz_modifier;
 
     Motors_Speed.front_left = collective + m1_pid;
     Motors_Speed.front_right = collective + m2_pid;

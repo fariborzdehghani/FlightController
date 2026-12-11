@@ -21,6 +21,7 @@ PID_t pid_roll, pid_pitch, pid_Gz, pid_altitude;
 static uint32_t tick_ms, sequence, transmit_ms;
 static bool sonar_pending, sonar_enabled;
 static double height_m, acceleration_ms2, pressure_shift_m;
+static double yaw_rate_dps;
 static float next_sonar_spike_cm;
 static FlightLogData_t last_log;
 
@@ -32,6 +33,7 @@ HAL_StatusTypeDef MPU6050_ReadAll(MPU6050_t *d)
 {
   d->Ax_ms = d->Ay_ms = 0.0;
   d->Az_ms = 9.80665 + acceleration_ms2;
+  d->Gz = yaw_rate_dps;
   d->attitude_trace = (AttitudeTrace_t){.sequence = ++sequence, .timestamp_ms = tick_ms,
                                       .valid = 1, .accel_z_g = (float)(d->Az_ms / 9.80665)};
   return HAL_OK;
@@ -268,6 +270,27 @@ static void TestDisarmedAltitude(void)
   SensorAcquisition_SetFlightHeightEnabled(0U);
 }
 
+static void TestYawCorrectionDirection(void)
+{
+  StartTakeoff();
+  Config.pidMaxOutput = 50.0;
+  PID_Init(&pid_Gz, 0.02, 0.0, 0.0);
+
+  for (int direction = -1; direction <= 1; ++direction)
+  {
+    yaw_rate_dps = 50.0 * direction;
+    Step();
+    const double base = last_log.base_throttle;
+    assert(fabs(last_log.Gz_p + direction) < 0.0001);
+    assert(fabs(Motors_Speed.front_left - (base - direction)) < 0.0001);
+    assert(fabs(Motors_Speed.back_right - (base - direction)) < 0.0001);
+    assert(fabs(Motors_Speed.front_right - (base + direction)) < 0.0001);
+    assert(fabs(Motors_Speed.back_left - (base + direction)) < 0.0001);
+  }
+
+  FlightControl_Stop();
+}
+
 int main(void)
 {
   TestSrf05Flight(false);
@@ -276,6 +299,7 @@ int main(void)
   TestTakeoffTimeout();
   TestSrf05TriggerSpacing();
   TestDisarmedAltitude();
+  TestYawCorrectionDirection();
   puts("SRF05 controls takeoff, hold and landing, with throttle-down after loss.");
   return 0;
 }
