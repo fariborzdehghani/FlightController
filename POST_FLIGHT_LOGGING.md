@@ -11,6 +11,26 @@ selector affects onboard downloads; live serial captures always use full detail.
 Update all three projects together. No CubeMX settings or regeneration are
 required for this feature; the existing UART, SPI, motor timers and LED are used.
 
+## Record sensors with the motors off
+
+While connected and disarmed, set the aircraft still and click **Record sensors
+(5 s)** in the Log tab. When DroneLogger shows **Waiting for movement**, lift
+the aircraft by hand. Sustained movement detected by the MPU6050 starts the
+five-second recording. Motor commands stay locked out throughout the wait and
+capture. **DISARM** cancels the wait or ends an active recording. The wait
+expires after 30 seconds if the aircraft stays still.
+
+Click **Download diagnostics** to save and review it. Sensor captures always
+download in full precision and include raw SRF05 echoes and their accept/reject
+decisions, the filtered altitude, the MPU6050 trace, and BMP280 altitude relative
+to the start of the recording. **Raw SRF05** in the altitude plot includes echoes
+the altitude estimator rejected. Below the approximately 8 cm reporting
+threshold, missing usable echoes are expected. Compare the raw range with a
+measured distance while the drone is level to check accuracy.
+
+The previous onboard log is replaced when recording starts. Files already
+downloaded to DroneLogger remain available.
+
 ## Build and use
 
 The current firmware builds are `build/Debug/FlightController.elf`
@@ -43,7 +63,7 @@ or desktop packet-format change is needed.
    requests landing. It works
    with a textbox focused too; while disarmed, L types normally. Backspace
    retains its usual text-editing behavior in all flight states.
-   After confirmed liftoff, usable SRF05 height above 12 cm enables controlled
+   After confirmed liftoff, usable fused height above 12 cm enables controlled
    descent: the altitude target starts at measured height and falls at 10 cm/s.
    The altitude PID controls thrust and attitude stabilization remains active.
    At 12 cm, above the drone's approximately 8 cm SRF05 reporting threshold,
@@ -260,11 +280,11 @@ for an operator stop and optionally 1 for bridge operator-link timeout.
 | Bytes | Log request (type 4) | Log response (type 5) |
 | --- | --- | --- |
 | 0 | 4 | 5 |
-| 1 | BEGIN=1, READ=2, END=3 | OK=0, empty=1, busy=2, session mismatch=3, range error=4 |
+| 1 | BEGIN=1, READ=2, END=3, RECORD_SENSORS=4 | OK=0, empty=1, busy=2, session mismatch=3, range error=4 |
 | 2 | Version=1 | Version=1 |
-| 3 | BEGIN profile: 0 compact (default), 1 full precision; READ/END zero | Payload length, 0..48 |
+| 3 | BEGIN profile: 0 compact (default), 1 full precision. Zero for other operations. | Payload length, 0..48 |
 | 4..7 | Nonzero desktop transfer id | Echoed transfer id |
-| 8..11 | READ chunk index; otherwise zero | READ index; BEGIN=0xFFFFFFFF; END=0xFFFFFFFE |
+| 8..11 | READ chunk index; otherwise zero | READ index; BEGIN=0xFFFFFFFF; END=0xFFFFFFFE; RECORD_SENSORS=0xFFFFFFFD |
 | 12..59 | Zero | Payload |
 | 60..61 | Zero | Zero |
 | 62..63 | CRC-16/CCITT-FALSE of bytes 0..61 | Same CRC |
@@ -278,8 +298,12 @@ Every request carries its nonzero transfer id at bytes 4..7. READ chunk indexes
 at bytes 8..11 start at zero; BEGIN and END requests leave those bytes zero.
 The special BEGIN/END sequence values are used only in responses. Keep the
 aircraft and bridge validators identical so valid requests are not discarded.
-END is idempotent. Requests are validated by the bridge and the aircraft;
-flight log requests do not refresh the aircraft's flight heartbeat.
+END is idempotent. RECORD_SENSORS returns one byte of status (1 waiting for
+movement, 2 recording, 3 complete, 4 wait timed out, 5 cancelled, 6 interrupted).
+Repeating the same request ID reads the current state without restarting the
+wait or the recording. Requests are
+validated by the bridge and the aircraft. Flight log requests do not refresh
+the aircraft's flight heartbeat.
 
 The bridge forwards validated responses as `FlightLog=` followed by 128 hex
 digits and newline over its existing 115200-baud serial port. The direct serial
@@ -294,8 +318,10 @@ projects. The desktop can open recordings in formats 1 through 11.
 
 The blob begins with a 64-byte header and 64-byte frozen configuration snapshot,
 followed by chronological 52-byte compact, 212-byte format-8, or 240-byte
-format-10 or format-11 records, and then chronological 104-byte messages, all little-endian. Stop reason 4 means a disarmed diagnostic snapshot; only this
-kind may contain configuration byte 0 equal to zero (not yet configured).
+format-10 or format-11 records, and then chronological 104-byte messages, all
+little-endian. Stop reason 4 means a disarmed diagnostic snapshot. Stop reason
+5 means a timed sensor capture completed. Both types can have configuration
+byte 0 equal to zero when the aircraft has no applied configuration.
 In the log snapshot only,
 configuration byte 44 stores effective hover throttle × 2 (the current/last
 learned estimate when header bit 3 is set), and byte 45 stores
@@ -304,7 +330,7 @@ configuration-command settings.
 
 Header offsets: magic `FLOG` at 0; uint16 version at 4, flags at 6 (bit 0 overwritten,
 bit 1 automatic full-precision fallback, bit 2 gyro-based roll/pitch damping,
-bit 3 automatic hover-throttle learning),
+bit 3 automatic hover-throttle learning, bit 4 motors-off sensor capture),
 uint32 session at 8, uint16 count at 12, record size at 14, interval at 16;
 byte stop reason at 18, HAL status at 19, uint16 application error at 20;
 uint32 start tick at 24, stop tick at 28, overwritten count at 32;
@@ -362,14 +388,14 @@ the SRF05 filter result at offset 207 reports the fusion decision.
 | 232 | uint32 | Scheduled BMP280 read in boot milliseconds |
 | 236 | uint8 | Fusion status (uninitialized, acquiring, tracking, degraded, invalid) |
 | 237–238 | uint8 each | Latest fusion SRF05 and BMP280 decisions (0 no sample, 1 accepted, 2 confirming, 3 invalid input, 4 invalid time, 5 innovation rejected, 6 invalid state, 7 sonar tilt or attitude rejected in format 11) |
-| 239 | uint8 | Flags (1 IMU used, 2 offset calibrated, 4 controller altitude published in direct-fusion builds) |
+| 239 | uint8 | Flags (1 IMU used, 2 offset calibrated, 4 fused altitude available to the controller) |
 
-The original altitude-availability bit still records whether an altitude was
-available in the attempt. The format-11 `altitude_fresh` field identifies
-published altitude in direct-fusion builds. Earlier recordings used it for
-the previous controller's validity decision. The fusion status independently
-describes estimator quality. See [Altitude fusion](ALTITUDE_FUSION.md)
-for replay and calibration.
+The current firmware sets the altitude-availability and vertical-speed-valid
+bits from the SRF05-based estimate. The `altitude_fresh` field and fusion flag 4
+indicate that the controller can use the estimated altitude. In these logs,
+the BMP280 diagnostic series is `bmp280_relative_cm`; the fusion pressure
+input field is empty. See [SRF05 altitude estimation](ALTITUDE_FUSION.md)
+for calibration and details on reviewing the raw echo trace.
 
 Format 4 replaces the float payload with 21 signed little-endian int16 values:
 

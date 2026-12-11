@@ -13,6 +13,10 @@ enum { HEIGHT, SPEED, ACCEL_BIAS, BARO_BIAS };
 #define SONAR_CONFIRM_MS 100U
 #define SONAR_MAX_CONFIRM_GAP_MS 110U
 #define SONAR_LOCAL_RECOVERY_MS 1000U
+#define SONAR_HISTORY_MIN_SAMPLES 3U
+#define SONAR_HISTORY_BASE_GATE_M 0.06f
+#define SONAR_HISTORY_MOTION_ALLOWANCE_S 0.10f
+#define SONAR_HISTORY_GAP_ALLOWANCE_MPS 0.10f
 #define BARO_COAST_MAX_SONAR_AGE_MS 2000U
 #define BARO_COAST_MAX_BMP_AGE_MS 250U
 #define BARO_COAST_MAX_HEIGHT_SIGMA_M 0.65f
@@ -20,6 +24,7 @@ enum { HEIGHT, SPEED, ACCEL_BIAS, BARO_BIAS };
 #define BARO_COAST_MAX_RESIDUAL_M 0.90f
 #define CONTROL_MAX_HEIGHT_SIGMA_M 0.15f
 #define CONTROL_MAX_SPEED_SIGMA_MS 0.50f
+#define SONAR_COAST_MAX_HEIGHT_SIGMA_M 0.20f
 #define INITIAL_ACQUISITION_MS 1500U
 #define BARO_REFERENCE_MAX_AGE_MS 300U
 
@@ -233,15 +238,20 @@ void AltitudeFusion_Predict(AltitudeFusion_t *f, uint32_t now_ms,
   f->prediction_good = Commit(f, x, p);
 }
 
-static bool Correct(AltitudeFusion_t *f, float residual, float variance,
+/* A delayed sample observes height - dt * speed, plus pressure bias for BMP280. */
+static float ProjectMeasurementCovariance(const AltitudeFusion_t *f, float dt,
+                                          bool barometer, float ph[N])
+{
+  for (unsigned i = 0U; i < N; ++i)
+    ph[i] = f->covariance[i][HEIGHT] - dt * f->covariance[i][SPEED] +
+        (barometer ? f->covariance[i][BARO_BIAS] : 0.0f);
+  return ph[HEIGHT] - dt * ph[SPEED] + (barometer ? ph[BARO_BIAS] : 0.0f);
+}
+
+static bool Correct(AltitudeFusion_t *f, float residual, float s, const float ph[N],
                     bool barometer, bool learn_baro_bias, bool learn_accel_bias,
                     float max_h, float max_v)
 {
-  float ph[N];
-  for (unsigned i = 0U; i < N; ++i)
-    ph[i] = f->covariance[i][HEIGHT] + (barometer ? f->covariance[i][BARO_BIAS] : 0.0f);
-  const float projected = ph[HEIGHT] + (barometer ? ph[BARO_BIAS] : 0.0f);
-  const float s = projected + variance;
   if (!isfinite(s) || s <= 0.0f) return false;
 
   /* Increase R to limit both height and speed corrections. Keep the
@@ -267,6 +277,42 @@ static bool Correct(AltitudeFusion_t *f, float residual, float variance,
   return Commit(f, x, p);
 }
 
+static bool SonarAgreesWithHistory(const AltitudeFusion_t *f, float measured_m,
+                                   uint32_t sample_ms, uint32_t gap_ms)
+{
+  float projected[ALTITUDE_FUSION_SONAR_HISTORY];
+  unsigned count = 0U;
+  const float speed_ms = f->state[SPEED];
+
+  for (unsigned i = 0U; i < f->sonar_history_count; ++i)
+  {
+    /* Keep a coherent window ending at the last accepted echo. A run of
+     * rejected echoes must not empty the reference before freshness expires. */
+    if (f->sonar_accepted_ms - f->sonar_history_ms[i] >
+        ALTITUDE_FUSION_SONAR_FRESH_MS) continue;
+    const uint32_t age_ms = sample_ms - f->sonar_history_ms[i];
+
+    /* Compare echoes at the same time so a steady climb or descent does not
+     * lag behind a median of older, unprojected heights. */
+    const float height_m = f->sonar_history_m[i] + speed_ms * (float)age_ms * 0.001f;
+    unsigned position = count;
+    while (position > 0U && projected[position - 1U] > height_m)
+    {
+      projected[position] = projected[position - 1U];
+      --position;
+    }
+    projected[position] = height_m;
+    ++count;
+  }
+
+  if (count < SONAR_HISTORY_MIN_SAMPLES) return true;
+  const float median_m = 0.5f * (projected[(count - 1U) / 2U] + projected[count / 2U]);
+  const float gate_m = SONAR_HISTORY_BASE_GATE_M +
+      SONAR_HISTORY_MOTION_ALLOWANCE_S * fabsf(speed_ms) +
+      SONAR_HISTORY_GAP_ALLOWANCE_MPS * (float)gap_ms * 0.001f;
+  return fabsf(measured_m - median_m) <= gate_m;
+}
+
 static AltitudeFusionDecision_t CheckSonar(AltitudeFusion_t *f, float range_m,
     float tilt_scale, uint32_t sample_ms, bool allow_reacquisition)
 {
@@ -285,6 +331,7 @@ static AltitudeFusionDecision_t CheckSonar(AltitudeFusion_t *f, float range_m,
   if (!isfinite(tilt_scale) || tilt_scale < 0.80f || tilt_scale > 1.0f)
   {
     f->sonar_candidates = 0U;
+    f->sonar_history_count = f->sonar_history_next = 0U;
     f->sonar_tilt_rejected = true;
     return ALTITUDE_FUSION_REJECTED_TILT;
   }
@@ -296,9 +343,17 @@ static AltitudeFusionDecision_t CheckSonar(AltitudeFusion_t *f, float range_m,
   f->sonar_residual_m = residual;
   const float sigma = 0.04f + 0.02f * fminf(fabsf(f->state[HEIGHT]), 4.0f) + 2.0f * dt;
   const float variance = sigma * sigma;
-  const float prediction_sigma = sqrtf(f->covariance[HEIGHT][HEIGHT] + variance);
+  float ph[N];
+  const float s = ProjectMeasurementCovariance(f, dt, false, ph) + variance;
+  const float prediction_sigma = sqrtf(s);
   const uint32_t gap_ms = sample_ms - f->sonar_accepted_ms;
   const bool recent = f->sonar_accepted != 0U && gap_ms <= ALTITUDE_FUSION_SONAR_FRESH_MS;
+  if (recent && !SonarAgreesWithHistory(f, measured_m, sample_ms, gap_ms))
+  {
+    f->sonar_candidates = 0U;
+    return ALTITUDE_FUSION_REJECTED_INNOVATION;
+  }
+
   const float motion_gate = 0.08f + 3.0f * (float)gap_ms * 0.001f;
   const bool normal = recent && fabsf(measured_m - f->last_sonar_m) <= motion_gate &&
       fabsf(residual) <= fminf(0.30f, 3.5f * prediction_sigma);
@@ -346,8 +401,17 @@ static AltitudeFusionDecision_t CheckSonar(AltitudeFusion_t *f, float range_m,
   }
 
   f->sonar_candidates = 0U;
-  if (!Correct(f, residual, variance, false, true, true, normal ? 0.08f : 0.04f, 0.30f))
+  if (!Correct(f, residual, s, ph, false, true, true, normal ? 0.08f : 0.04f, 0.30f))
     return ALTITUDE_FUSION_REJECTED_STATE;
+
+  /* Update the median reference only after the new echo corrects the
+   * estimator. Previous echoes are used for validation, not fused twice. */
+  if (!normal) f->sonar_history_count = f->sonar_history_next = 0U;
+  const uint8_t index = f->sonar_history_next;
+  f->sonar_history_m[index] = measured_m;
+  f->sonar_history_ms[index] = sample_ms;
+  f->sonar_history_next = (uint8_t)((index + 1U) % ALTITUDE_FUSION_SONAR_HISTORY);
+  if (f->sonar_history_count < ALTITUDE_FUSION_SONAR_HISTORY) ++f->sonar_history_count;
   f->sonar_accepted_ms = sample_ms;
   f->last_sonar_m = measured_m;
   return ALTITUDE_FUSION_ACCEPTED;
@@ -404,14 +468,18 @@ static AltitudeFusionDecision_t CheckBmp(AltitudeFusion_t *f, float altitude_m, 
 
   const float base_sigma = (aiding ? 0.28f : 0.50f) + 2.0f * dt;
   const float variance = base_sigma * base_sigma;
-  const float s = f->covariance[HEIGHT][HEIGHT] + f->covariance[BARO_BIAS][BARO_BIAS] +
-      2.0f * f->covariance[HEIGHT][BARO_BIAS] + variance;
+  float ph[N];
+  const float projected = ProjectMeasurementCovariance(f, dt, true, ph);
+  const float s = projected + variance;
   if (!isfinite(s) || s <= 0.0f) return ALTITUDE_FUSION_REJECTED_STATE;
   const float weight = fmaxf(1.0f, fabsf(residual) / (2.5f * sqrtf(s)));
-  return Correct(f, residual, variance * weight * weight, true, anchored,
-                  anchored || (aiding && fabsf(residual) <= 0.50f),
-                  aiding ? 0.080f : (anchored ? 0.025f : 0.008f),
-                  aiding ? 0.24f : (anchored ? 0.08f : 0.035f))
+  /* Consistent pressure observations can constrain residual IMU drift even
+   * before sonar acquisition. Only a fresh sonar track can calibrate pressure bias. */
+  const bool learn_accel_bias = anchored || fabsf(residual) <= 0.50f;
+  return Correct(f, residual, projected + variance * weight * weight, ph, true, anchored,
+                  learn_accel_bias,
+                  aiding ? 0.080f : (learn_accel_bias ? 0.025f : 0.008f),
+                  aiding ? 0.24f : (learn_accel_bias ? 0.08f : 0.035f))
       ? ALTITUDE_FUSION_ACCEPTED : ALTITUDE_FUSION_REJECTED_STATE;
 }
 
@@ -434,12 +502,6 @@ void AltitudeFusion_CorrectBmp(AltitudeFusion_t *f, float altitude_m, uint32_t s
     }
   }
   else ++f->bmp_rejected;
-}
-
-void AltitudeFusion_ReadMotion(const AltitudeFusion_t *f, double *height_cm, double *velocity_ms)
-{
-  *height_cm = (double)f->state[HEIGHT] * 100.0;
-  *velocity_ms = f->state[SPEED];
 }
 
 AltitudeFusionEstimate_t AltitudeFusion_GetEstimate(const AltitudeFusion_t *f,
@@ -465,10 +527,13 @@ AltitudeFusionEstimate_t AltitudeFusion_GetEstimate(const AltitudeFusion_t *f,
   };
   if (optional_sonar)
   {
+    if (!f->armed) return result;
     result.status = ALTITUDE_FUSION_INVALID;
-    if (!f->flying || !f->prediction_good || !f->imu_used ||
-        !isfinite(result.height_m) || result.height_m < 0.0f ||
-        !isfinite(result.velocity_ms))
+    if (!f->flying || (f->prediction_good && !f->sonar_accepted && f->bmp_accepted < 2U &&
+        now - f->flight_started_ms <= INITIAL_ACQUISITION_MS))
+      result.status = ALTITUDE_FUSION_ACQUIRING;
+    if (!f->flying || !f->prediction_good || !isfinite(result.height_m) ||
+        result.height_m < 0.0f || !isfinite(result.velocity_ms))
       return result;
 
     const bool pressure_usable = f->bmp_control_samples >= 2U &&
@@ -476,13 +541,21 @@ AltitudeFusionEstimate_t AltitudeFusion_GetEstimate(const AltitudeFusion_t *f,
     const bool sonar_usable = f->sonar_accepted && !f->sonar_tilt_rejected &&
         result.sonar_age_ms <= ALTITUDE_FUSION_SONAR_FRESH_MS &&
         result.sigma_height_m <= CONTROL_MAX_HEIGHT_SIGMA_M;
-    result.baro_aided = !sonar_usable && pressure_usable &&
+    result.sonar_coasting = f->sonar_history_count >= SONAR_HISTORY_MIN_SAMPLES &&
+        !f->sonar_tilt_rejected &&
+        result.sonar_age_ms > ALTITUDE_FUSION_SONAR_FRESH_MS &&
+        result.sonar_age_ms <= ALTITUDE_FUSION_SONAR_COAST_MS &&
+        result.sigma_height_m <= SONAR_COAST_MAX_HEIGHT_SIGMA_M &&
+        result.sigma_velocity_ms <= CONTROL_MAX_SPEED_SIGMA_MS;
+    result.baro_aided = !sonar_usable && pressure_usable && f->imu_used &&
         result.sigma_height_m <= BARO_COAST_MAX_HEIGHT_SIGMA_M &&
         result.sigma_velocity_ms <= BARO_COAST_MAX_SPEED_SIGMA_MS;
-    result.height_valid = (sonar_usable && result.sigma_velocity_ms <= 2.0f) || result.baro_aided;
+    result.height_valid = (sonar_usable && result.sigma_velocity_ms <= 2.0f) ||
+        result.sonar_coasting || result.baro_aided;
     result.velocity_valid = result.height_valid && result.sigma_velocity_ms <= CONTROL_MAX_SPEED_SIGMA_MS;
     if (result.height_valid)
-      result.status = sonar_usable && pressure_usable ? ALTITUDE_FUSION_FULL_FUSION : ALTITUDE_FUSION_DEGRADED;
+      result.status = sonar_usable && pressure_usable && f->imu_used
+          ? ALTITUDE_FUSION_FULL_FUSION : ALTITUDE_FUSION_DEGRADED;
     return result;
   }
 

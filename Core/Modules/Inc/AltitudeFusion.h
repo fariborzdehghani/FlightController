@@ -7,6 +7,8 @@
 #define ALTITUDE_FUSION_BMP_INTERVAL_MS 100U
 #define ALTITUDE_FUSION_IMU_BIAS_SAMPLE_COUNT 64U
 #define ALTITUDE_FUSION_SONAR_FRESH_MS 300U
+#define ALTITUDE_FUSION_SONAR_COAST_MS 500U
+#define ALTITUDE_FUSION_SONAR_HISTORY 5U
 #define ALTITUDE_FUSION_STATE_COUNT 4U
 
 typedef enum {
@@ -49,6 +51,7 @@ typedef struct {
   AltitudeFusionDecision_t sonar_decision, bmp_decision;
   bool imu_used, offset_calibrated;
   bool height_valid, velocity_valid;
+  bool sonar_coasting; /* Bounded prediction beyond the fresh echo window. */
   bool baro_aided; /* Pressure-backed diagnostic quality. */
 } AltitudeFusionEstimate_t;
 
@@ -58,6 +61,8 @@ typedef struct {
   float preflight_accel, accel_zero, baro_reference, offset_m;
   float preflight_baro[7];
   float accel_filtered, sonar_candidate_m, sonar_candidate_residual_m, last_sonar_m;
+  float sonar_history_m[ALTITUDE_FUSION_SONAR_HISTORY];
+  uint32_t sonar_history_ms[ALTITUDE_FUSION_SONAR_HISTORY];
   float sonar_residual_m, bmp_residual_m, bmp_relative_m, bmp_control_height_m;
   uint32_t bmp_control_ms;
   uint8_t bmp_control_samples;
@@ -66,6 +71,7 @@ typedef struct {
   uint32_t preflight_baro_ms, sonar_candidate_start_ms, sonar_candidate_ms;
   uint32_t sonar_accepted, sonar_rejected, bmp_accepted, bmp_rejected;
   uint8_t preflight_accel_count, preflight_baro_count, preflight_baro_next, sonar_candidates;
+  uint8_t sonar_history_count, sonar_history_next;
   AltitudeFusionDecision_t sonar_decision, bmp_decision;
   bool armed, flying, accel_calibrated, offset_calibrated, imu_seen, imu_good, imu_used;
   bool sonar_seen, bmp_seen, prediction_good, sonar_pair, sonar_tilt_rejected;
@@ -85,8 +91,6 @@ AltitudeFusionDecision_t AltitudeFusion_CorrectSonar(
     uint32_t sample_ms, bool allow_reacquisition);
 void AltitudeFusion_CorrectBmp(AltitudeFusion_t *fusion, float altitude_m,
                                uint32_t sample_ms);
-void AltitudeFusion_ReadMotion(const AltitudeFusion_t *fusion, double *height_cm,
-                               double *velocity_ms);
 AltitudeFusionEstimate_t AltitudeFusion_GetEstimate(const AltitudeFusion_t *fusion,
                                                      bool optional_sonar);
 

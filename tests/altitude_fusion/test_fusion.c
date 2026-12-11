@@ -184,6 +184,58 @@ static void TestLossAndFalseEchoes(void)
   CHECK(AltitudeFusion_GetEstimate(&f, false).status == ALTITUDE_FUSION_FULL_FUSION);
 }
 
+static void TestSonarHistoryAndHold(void)
+{
+  AltitudeFusion_t f;
+  Start(&f, 1000U, false, false);
+  for (uint32_t t = 1010U; t <= 1600U; t += 10U)
+  {
+    AltitudeFusion_Predict(&f, t, NULL);
+    if ((t - 1000U) % 60U == 0U)
+      AltitudeFusion_CorrectSonar(&f, 0.12f, 1.0f, t, true);
+  }
+  CHECK(f.sonar_history_count == ALTITUDE_FUSION_SONAR_HISTORY);
+  CHECK(AltitudeFusion_GetEstimate(&f, true).height_valid);
+  const uint32_t accepted = f.sonar_accepted;
+  const uint32_t last_good_ms = f.sonar_accepted_ms;
+
+  /* The first spike is within the original innovation and motion limits.
+   * Continued spikes must neither move the tracked height nor renew its age. */
+  for (uint32_t t = 1610U; t <= 1900U; t += 10U)
+  {
+    AltitudeFusion_Predict(&f, t, NULL);
+    if ((t - 1600U) % 60U == 0U)
+      CHECK(AltitudeFusion_CorrectSonar(&f, 0.27f, 1.0f, t, false) ==
+            ALTITUDE_FUSION_REJECTED_INNOVATION);
+    CHECK(f.sonar_accepted == accepted && f.sonar_accepted_ms == last_good_ms);
+  }
+  AltitudeFusionEstimate_t e = AltitudeFusion_GetEstimate(&f, true);
+  CHECK(e.sonar_age_ms == 300U && e.height_valid && !e.sonar_coasting &&
+        fabsf(e.height_m - 0.08f) < 0.03f);
+  AltitudeFusion_Predict(&f, 1901U, NULL);
+  e = AltitudeFusion_GetEstimate(&f, true);
+  CHECK(e.sonar_age_ms == 301U && e.height_valid && e.velocity_valid && e.sonar_coasting);
+
+  AltitudeFusion_t recovered = f;
+  AltitudeFusion_Predict(&recovered, 1960U, NULL);
+  CHECK(AltitudeFusion_CorrectSonar(&recovered, 0.12f, 1.0f, 1960U, false) ==
+        ALTITUDE_FUSION_CONFIRMING);
+  CHECK(AltitudeFusion_GetEstimate(&recovered, true).sonar_coasting);
+  AltitudeFusion_Predict(&recovered, 2020U, NULL);
+  CHECK(AltitudeFusion_CorrectSonar(&recovered, 0.12f, 1.0f, 2020U, false) ==
+        ALTITUDE_FUSION_ACCEPTED);
+  e = AltitudeFusion_GetEstimate(&recovered, true);
+  CHECK(e.height_valid && !e.sonar_coasting && e.sonar_age_ms == 0U);
+  CHECK(recovered.sonar_history_count == 1U && recovered.sonar_accepted_ms == 2020U);
+
+  for (uint32_t t = 1910U; t <= 2100U; t += 10U)
+    AltitudeFusion_Predict(&f, t, NULL);
+  CHECK(AltitudeFusion_GetEstimate(&f, true).sonar_coasting);
+  AltitudeFusion_Predict(&f, 2101U, NULL);
+  e = AltitudeFusion_GetEstimate(&f, true);
+  CHECK(e.sonar_age_ms == 501U && !e.height_valid && !e.velocity_valid && !e.sonar_coasting);
+}
+
 static void TestControlValidity(void)
 {
   AltitudeFusion_t f;
@@ -329,6 +381,45 @@ static void TestTimingAndSensorOptions(void)
     CHECK((e.bmp_accepted != 0U) == ((mask & 4U) != 0U));
     CHECK(e.status == ((mask & 2U) ? ((mask & 1U) ? ALTITUDE_FUSION_FULL_FUSION :
           ALTITUDE_FUSION_DEGRADED) : ALTITUDE_FUSION_INVALID));
+    if (mask == 2U)
+    {
+      const AltitudeFusionEstimate_t sonar_only = AltitudeFusion_GetEstimate(&f, true);
+      CHECK(sonar_only.status == ALTITUDE_FUSION_DEGRADED && sonar_only.height_valid);
+    }
+    CheckCovariance(&f);
+  }
+}
+
+static void TestDelayedMeasurement(void)
+{
+  for (unsigned barometer = 0U; barometer <= 1U; ++barometer)
+  {
+    AltitudeFusion_t f;
+    Start(&f, 1000U, true, true);
+    /* With zero height-speed cross-covariance, only the measurement delay
+     * couples the residual into the vertical speed. */
+    f.last_prediction_ms = 1100U;
+    f.state[0] = 0.12f;
+    f.covariance[1][1] = 0.36f;
+    float sigma = 0.04f + 0.02f * 0.12f + 0.08f;
+    float projected = f.covariance[0][0] + 0.04f * 0.04f * f.covariance[1][1];
+    if (barometer)
+    {
+      sigma = 0.50f + 0.08f;
+      projected += f.covariance[3][3];
+      AltitudeFusion_CorrectBmp(&f, 5.14f, 1060U);
+      CHECK(f.bmp_decision == ALTITUDE_FUSION_ACCEPTED);
+    }
+    else
+    {
+      f.sonar_accepted = 1U;
+      f.sonar_accepted_ms = 1000U;
+      f.last_sonar_m = 0.12f;
+      CHECK(AltitudeFusion_CorrectSonar(&f, 0.18f, 1.0f, 1060U, false) ==
+            ALTITUDE_FUSION_ACCEPTED);
+    }
+    const float expected_speed = -0.04f * 0.36f * 0.02f / (projected + sigma * sigma);
+    CHECK(fabsf(f.state[1] - expected_speed) < 1e-6f);
     CheckCovariance(&f);
   }
 }
@@ -339,9 +430,11 @@ int main(void)
   TestArmedWait();
   TestFlight();
   TestLossAndFalseEchoes();
+  TestSonarHistoryAndHold();
   TestControlValidity();
   TestOptionalSonarValidity();
   TestTimingAndSensorOptions();
+  TestDelayedMeasurement();
   puts("Altitude fusion host tests passed.");
   return EXIT_SUCCESS;
 }

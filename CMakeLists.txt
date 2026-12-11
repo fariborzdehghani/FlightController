@@ -87,6 +87,7 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
 set(imu_source_hashes "")
 set(estimator_sources Core/Src/MPU6050.c Core/Inc/MPU6050.h
                       Core/Inc/AttitudeTrace.h Core/Inc/SensorConfig.h
+                      Core/Src/srf05.c Core/Inc/srf05.h
                       Core/Modules/Inc/AltitudeFusion.h Core/Modules/Src/AltitudeFusion.c
                       Core/Modules/Src/SensorAcquisition.c)
 foreach(imu_source IN LISTS estimator_sources)

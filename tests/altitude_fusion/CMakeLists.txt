@@ -26,5 +26,22 @@ target_include_directories(altitude_fusion_flight_control PRIVATE hal ../../Core
 target_link_libraries(altitude_fusion_flight_control PRIVATE altitude_fusion)
 add_test(NAME altitude_fusion_flight_control COMMAND altitude_fusion_flight_control)
 
+add_executable(sensor_capture_tests
+    sensor_capture.c
+    ../../Core/Src/FlightRecorder.c
+    ../../Core/Src/Logger.c)
+target_include_directories(sensor_capture_tests PRIVATE hal ../../Core/Inc ../../Core/Modules/Inc)
+if(NOT MSVC)
+    target_link_libraries(sensor_capture_tests PRIVATE m)
+endif()
+add_test(NAME sensor_capture COMMAND sensor_capture_tests)
+
+add_executable(srf05_driver_tests srf05_driver.c ../../Core/Src/srf05.c)
+target_include_directories(srf05_driver_tests PRIVATE srf05_hal ../../Core/Inc)
+if(NOT MSVC)
+    target_link_libraries(srf05_driver_tests PRIVATE m)
+endif()
+add_test(NAME srf05_driver COMMAND srf05_driver_tests)
+
 add_executable(altitude_fusion_replay replay.c)
 target_link_libraries(altitude_fusion_replay PRIVATE altitude_fusion)

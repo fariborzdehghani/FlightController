@@ -81,7 +81,9 @@ static void FlightControl_BeginLanding(AppErrorCode_t reason)
   }
   else
   {
-    LogError(2007, "Takeoff timeout: gradual throttle-down landing started");
+    LogError(2007, reason == APP_ERROR_ALTITUDE_UNAVAILABLE
+        ? "SRF05 altitude lost: gradual throttle-down landing started"
+        : "Takeoff timeout: gradual throttle-down landing started");
   }
 }
 
@@ -170,6 +172,8 @@ static void FlightControl_LearnHoverThrottle(double dt)
       altitude_control_active && !landing_active &&
       !takeoff_collective_slew_active && !previous_mixer_limited &&
       altitude_target_cm == Config.takeoffAltitudeCm &&
+      flightData.takeoff_altitude_available && !flightData.takeoff_altitude_coasting &&
+      flightData.Vz_valid &&
       fabs(flightData.Vz) <= HOVER_LEARN_MAX_SPEED_MS &&
       fabs(flightData.roll_deg) <= HOVER_LEARN_MAX_TILT_DEG &&
       fabs(flightData.pitch_deg) <= HOVER_LEARN_MAX_TILT_DEG &&
@@ -217,6 +221,7 @@ void FlightControl_RequestLanding(void)
   {
     flightData = SensorAcquisition_GetFlightData();
     if ((altitude_control_active || manual_throttle_active) &&
+        flightData.takeoff_altitude_available &&
         flightData.takeoff_altitude > LANDING_NEAR_GROUND_CM)
     {
       landing_active = 1U;
@@ -340,6 +345,11 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
     return AppError_Set(APP_ERROR_MAXIMUM_FLIGHT_ANGLE, HAL_ERROR);
   }
 
+  /* The takeoff ramp can run while the SRF05 is below its useful range.
+   * During automatic altitude control, loss of a usable estimate needs a landing. */
+  if (altitude_control_active && !flightData.takeoff_altitude_available)
+    FlightControl_BeginLanding(APP_ERROR_ALTITUDE_UNAVAILABLE);
+
   if (droneState.state == DRONE_STATE_TAKEOFF && !landing_active &&
       !manual_throttle_active &&
       !Config.disableSrf05Failsafe)
@@ -434,7 +444,8 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
     {
       /* Fusion starts from the takeoff reference. Confirm a sustained rise
        * while retaining the configured open-loop throttle ramp and timeouts. */
-      if (flightData.takeoff_altitude >= TAKEOFF_MIN_CLIMB_CM)
+      if (flightData.takeoff_altitude_available && !flightData.takeoff_altitude_coasting &&
+          flightData.takeoff_altitude >= TAKEOFF_MIN_CLIMB_CM)
       {
         liftoff_confirm_s += dt;
         if (liftoff_confirm_samples < TAKEOFF_CONFIRM_MIN_SAMPLES)
@@ -477,17 +488,22 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
 
     if (altitude_control_active)
     {
+      /* Keep P and D active during brief prediction-only intervals. */
+      const uint8_t hold_integral =
+          takeoff_collective_slew_active || flightData.takeoff_altitude_coasting;
       altitude_modifier = PID_CalculateWithRate(&pid_altitude,
-          altitude_target_cm - flightData.takeoff_altitude, flightData.Vz * 100.0,
-          dt, takeoff_collective_slew_active ? PID_INTEGRAL_HOLD : 1U);
+          altitude_target_cm - flightData.takeoff_altitude,
+          flightData.Vz_valid ? flightData.Vz * 100.0 : 0.0,
+          dt, hold_integral ? PID_INTEGRAL_HOLD : 1U);
 
       if (droneState.state == DRONE_STATE_TAKEOFF && !landing_active)
       {
         const uint8_t near_target =
             altitude_target_cm == Config.takeoffAltitudeCm &&
+            !flightData.takeoff_altitude_coasting &&
             fabs(flightData.takeoff_altitude - Config.takeoffAltitudeCm) <=
                 TAKEOFF_SETTLE_TOLERANCE_CM &&
-            fabs(flightData.Vz) <= TAKEOFF_SETTLE_SPEED_MS;
+            flightData.Vz_valid && fabs(flightData.Vz) <= TAKEOFF_SETTLE_SPEED_MS;
         takeoff_settled_s = near_target ? takeoff_settled_s + dt : 0.0;
       }
     }

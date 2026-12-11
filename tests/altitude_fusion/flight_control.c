@@ -19,8 +19,9 @@ MotorSpeeds_t Motors_Speed;
 FlightData_t flightData;
 PID_t pid_roll, pid_pitch, pid_Gz, pid_altitude;
 static uint32_t tick_ms, sequence, transmit_ms;
-static bool sonar_pending, sonar_enabled, bmp_enabled;
+static bool sonar_pending, sonar_enabled;
 static double height_m, acceleration_ms2, pressure_shift_m;
+static float next_sonar_spike_cm;
 static FlightLogData_t last_log;
 
 uint32_t HAL_GetTick(void) { return tick_ms; }
@@ -44,7 +45,6 @@ HAL_StatusTypeDef QMC5883P_CompensatedYaw(float roll, float pitch, float *yaw)
 }
 HAL_StatusTypeDef BMP280_ReadAltitude(float *h)
 {
-  if (!bmp_enabled) return HAL_ERROR;
   *h = 5.0f + (float)(height_m + pressure_shift_m);
   return HAL_OK;
 }
@@ -64,7 +64,8 @@ HAL_StatusTypeDef SRF05_ReadMeasurement(float *cm, uint32_t *stamp)
     return HAL_TIMEOUT;
   }
   *stamp = transmit_ms + 5;
-  *cm = (float)(100 * height_m);
+  *cm = next_sonar_spike_cm > 0.0f ? next_sonar_spike_cm : (float)(100 * height_m);
+  next_sonar_spike_cm = 0.0f;
   sonar_pending = false;
   return HAL_OK;
 }
@@ -98,16 +99,21 @@ static void Step(void)
                                   FlightControl_IsAcquiringTakeoffHeight()).hal_status == HAL_OK);
   const FlightData_t acquired = SensorAcquisition_GetFlightData();
   const AltitudeFusionEstimate_t fused = SensorAcquisition_GetAltitudeFusion();
+  assert(acquired.takeoff_altitude_available == fused.height_valid);
+  assert(acquired.takeoff_altitude_coasting == fused.sonar_coasting);
+  assert(acquired.Vz_valid == fused.velocity_valid);
   if (acquired.takeoff_altitude_available)
-  {
     assert(fabs(acquired.takeoff_altitude - fused.height_m * 100.0) < 0.0001);
-    assert(acquired.Vz_valid && acquired.Vz == fused.velocity_ms);
-  }
+  if (acquired.Vz_valid) assert(acquired.Vz == fused.velocity_ms);
   if (droneState.state >= DRONE_STATE_ARMED)
   {
     assert(FlightControl_Update(0.01) == HAL_OK);
     if (last_log.altitude_control_active)
-      assert(fabs(last_log.altitude_d + pid_altitude.Kd * flightData.Vz * 100.0) < 0.0001);
+    {
+      assert(acquired.takeoff_altitude_available);
+      const double rate = acquired.Vz_valid ? flightData.Vz * 100.0 : 0.0;
+      assert(fabs(last_log.altitude_d + pid_altitude.Kd * rate) < 0.0001);
+    }
   }
   if (droneState.state == DRONE_STATE_TAKEOFF && FlightControl_IsTakeoffComplete())
     droneState.state = DRONE_STATE_FLYING;
@@ -118,7 +124,7 @@ static void StartTakeoff(void)
   height_m = 0.0;
   last_log = (FlightLogData_t){0};
   acceleration_ms2 = pressure_shift_m = 0.0;
-  bmp_enabled = true;
+  next_sonar_spike_cm = 0.0f;
   sonar_enabled = false;
   Config = (DroneConfig_t){.minThrottle = 25, .maxThrottle = 75, .maxAngle = 35,
                           .armThrottle = 30, .takeoffThrottleRampPerSecond = 25,
@@ -139,42 +145,72 @@ static void StartTakeoff(void)
   droneState.state = DRONE_STATE_TAKEOFF;
 }
 
-static void TestDirectFusionControl(void)
+static void TestSrf05Flight(bool land_first)
 {
   StartTakeoff();
-  for (unsigned i = 0; i < 490; ++i)
+  sonar_enabled = true;
+  /* The other sensors disagree deliberately throughout takeoff and hover. */
+  acceleration_ms2 = 0.6;
+  pressure_shift_m = 1.4;
+  for (unsigned i = 0; i < 520; ++i)
   {
     const double u = (i * 0.01 - 0.35) / 1.60;
-    if (u > 0.0 && u < 1.0)
-    {
-      height_m = 0.80 * u * u * (3.0 - 2.0 * u);
-      acceleration_ms2 = (0.80 / (1.60 * 1.60)) * (6.0 - 12.0 * u);
-    }
-    else
-    {
-      height_m = u >= 1.0 ? 0.80 : 0.0;
-      acceleration_ms2 = 0.0;
-    }
+    height_m = u <= 0.0 ? 0.0 : u >= 1.0 ? 0.80 : 0.80 * u * u * (3.0 - 2.0 * u);
     Step();
   }
   assert(droneState.state == DRONE_STATE_FLYING && last_log.altitude_control_active);
   assert(last_log.altitude_target == 80.0f);
-  assert(SensorAcquisition_GetAltitudeFusion().sonar_accepted == 0U);
-
-  bmp_enabled = false;
-  const uint32_t pressure_updates = SensorAcquisition_GetAltitudeFusion().bmp_accepted;
-  for (unsigned i = 0; i < 70; ++i) Step();
   const AltitudeFusionEstimate_t fused = SensorAcquisition_GetAltitudeFusion();
-  assert(fused.status == ALTITUDE_FUSION_INVALID && fused.bmp_accepted == pressure_updates);
-  assert(flightData.takeoff_altitude_available && last_log.altitude_control_active);
-  assert(!FlightControl_IsLanding() && last_log.altitude_target == 80.0f);
+  assert(fused.sonar_accepted > 0U && fused.height_valid && fused.velocity_valid);
+  assert(!fused.imu_used && fused.bmp_decision == ALTITUDE_FUSION_NO_SAMPLE);
+  assert(fabs(fused.height_m - height_m) < 0.02 && fabs(fused.velocity_ms) < 0.10);
+  assert(fabs(flightData.fly_altitude - 7.2) < 0.001);
 
+  next_sonar_spike_cm = 200.0f;
+  for (unsigned i = 0; i < 10 && next_sonar_spike_cm > 0.0f; ++i) Step();
+  assert(last_log.srf05_trace.raw_distance_cm == 200.0f);
+  assert(last_log.srf05_trace.filter_result == ALTITUDE_FUSION_REJECTED_INNOVATION);
+  assert(last_log.altitude_control_active && fabs(last_log.altitude - 80.0f) < 2.0f);
+
+  if (land_first)
+  {
+    FlightControl_RequestLanding();
+    Step();
+    assert(FlightControl_IsLanding() && last_log.altitude_control_active);
+    const float initial_landing_target = last_log.altitude_target;
+    for (unsigned i = 0; i < 10; ++i) Step();
+    assert(last_log.altitude_control_active && last_log.altitude_target < initial_landing_target);
+  }
+
+  sonar_enabled = false;
+  for (unsigned i = 0; i < 35; ++i) Step();
+  assert(flightData.takeoff_altitude_coasting && last_log.altitude_control_active);
+  for (unsigned i = 0; i < 20; ++i) Step();
+  assert(!flightData.takeoff_altitude_available && !flightData.Vz_valid);
+  assert(FlightControl_IsLanding() && !last_log.altitude_control_active);
+  assert(last_log.altitude_p == 0.0f && last_log.altitude_d == 0.0f);
+}
+
+static void TestUnconfirmedTakeoff(void)
+{
+  StartTakeoff();
+  sonar_enabled = true;
+  /* Below 8 cm, sonar produces no usable echo even if the other sensors
+   * suggest motion. The initial ramp should continue. */
+  acceleration_ms2 = 0.6;
+  pressure_shift_m = 0.5;
+  for (unsigned i = 0; i < 100; ++i)
+  {
+    Step();
+    assert(!FlightControl_IsLanding() && !last_log.altitude_control_active);
+  }
+  assert(fabs(flightData.takeoff_altitude) < 0.001);
+  assert(!flightData.takeoff_altitude_available && !flightData.Vz_valid);
+  assert(SensorAcquisition_GetAltitudeFusion().sonar_accepted == 0U);
+  assert(last_log.base_throttle > Config.armThrottle);
   FlightControl_RequestLanding();
   Step();
-  assert(FlightControl_IsLanding() && last_log.altitude_control_active);
-  const float initial_landing_target = last_log.altitude_target;
-  for (unsigned i = 0; i < 10; ++i) Step();
-  assert(last_log.altitude_control_active && last_log.altitude_target < initial_landing_target);
+  assert(FlightControl_IsLanding() && !last_log.altitude_control_active);
 }
 
 static void TestTakeoffTimeout(void)
@@ -188,10 +224,58 @@ static void TestTakeoffTimeout(void)
   assert(FlightControl_IsLanding());
 }
 
+static void TestSrf05TriggerSpacing(void)
+{
+  droneState.state = DRONE_STATE_CONFIGURED;
+  sonar_enabled = false;
+  SensorAcquisition_Init();
+  assert(SensorAcquisition_Start().hal_status == HAL_OK);
+  Step();
+  const uint32_t first_trigger_ms = tick_ms;
+  assert(transmit_ms == first_trigger_ms);
+
+  SensorAcquisition_ArmAltitudeFusion(tick_ms);
+  SensorAcquisition_SetFlightHeightEnabled(1U);
+  for (unsigned i = 0; i < 7U; ++i)
+  {
+    Step();
+    assert(transmit_ms == first_trigger_ms);
+  }
+  Step();
+  assert(transmit_ms == first_trigger_ms + 80U);
+  SensorAcquisition_Stop();
+}
+
+static void TestDisarmedAltitude(void)
+{
+  droneState.state = DRONE_STATE_CONFIGURED;
+  Motors_Speed = (MotorSpeeds_t){0};
+  acceleration_ms2 = pressure_shift_m = 0.0;
+  height_m = 0.0;
+  sonar_enabled = true;
+  SensorAcquisition_Init();
+  assert(SensorAcquisition_Start().hal_status == HAL_OK);
+  SensorAcquisition_ArmAltitudeFusion(tick_ms);
+  SensorAcquisition_SetFlightHeightEnabled(1U);
+  for (unsigned i = 0; i < 20; ++i) Step();
+  assert(!SensorAcquisition_GetFlightData().takeoff_altitude_available);
+  height_m = 0.12;
+  for (unsigned i = 0; i < 100; ++i) Step();
+  const FlightData_t sample = SensorAcquisition_GetFlightData();
+  assert(sample.takeoff_altitude_available && fabs(sample.takeoff_altitude - 12.0) < 1.0);
+  assert(sample.srf05_trace.flags & SRF05_TRACE_HAVE_ACCEPTED);
+  assert(droneState.state == DRONE_STATE_CONFIGURED && Motors_Speed.front_left == 0.0);
+  SensorAcquisition_SetFlightHeightEnabled(0U);
+}
+
 int main(void)
 {
-  TestDirectFusionControl();
+  TestSrf05Flight(false);
+  TestSrf05Flight(true);
+  TestUnconfirmedTakeoff();
   TestTakeoffTimeout();
-  puts("Fused altitude controls takeoff, hold and landing without sonar or pressure eligibility checks.");
+  TestSrf05TriggerSpacing();
+  TestDisarmedAltitude();
+  puts("SRF05 controls takeoff, hold and landing, with throttle-down after loss.");
   return 0;
 }

@@ -17,7 +17,8 @@
 #define FLIGHT_LOG_BEGIN 1u
 #define FLIGHT_LOG_READ 2u
 #define FLIGHT_LOG_END 3u
-/* BEGIN byte 3 selects the download; READ/END must leave it zero. */
+#define FLIGHT_LOG_RECORD_SENSORS 4u
+/* BEGIN byte 3 selects the download; other operations leave it zero. */
 #define FLIGHT_LOG_PROFILE_COMPACT 0u
 #define FLIGHT_LOG_PROFILE_FULL 1u
 #define FLIGHT_LOG_PAYLOAD_SIZE 48u
@@ -28,6 +29,15 @@
 #define FLIGHT_LOG_RANGE_ERROR 4u
 #define FLIGHT_LOG_BEGIN_SEQUENCE UINT32_MAX
 #define FLIGHT_LOG_END_SEQUENCE (UINT32_MAX - 1u)
+#define FLIGHT_LOG_RECORD_SENSORS_SEQUENCE (UINT32_MAX - 2u)
+/* RECORD_SENSORS replies contain one byte of capture state. A request ID
+ * starts the wait once. Resending it reads the current state. */
+#define FLIGHT_LOG_SENSOR_WAITING 1u
+#define FLIGHT_LOG_SENSOR_RECORDING 2u
+#define FLIGHT_LOG_SENSOR_COMPLETE 3u
+#define FLIGHT_LOG_SENSOR_TIMED_OUT 4u
+#define FLIGHT_LOG_SENSOR_CANCELLED 5u
+#define FLIGHT_LOG_SENSOR_INTERRUPTED 6u
 /* Optional DISARM byte 2 distinguishes bridge operator-link loss from a pilot stop. */
 #define CONTROL_DISARM_REASON_LINK_TIMEOUT 1u
 
@@ -69,7 +79,7 @@ static inline bool FlightLog_IsRequestValid(const uint8_t *packet)
    */
   if (packet == NULL ||
       packet[0] != PACKET_TYPE_LOG_REQUEST || packet[2] != FLIGHT_LOG_VERSION ||
-      packet[1] < FLIGHT_LOG_BEGIN || packet[1] > FLIGHT_LOG_END ||
+      packet[1] < FLIGHT_LOG_BEGIN || packet[1] > FLIGHT_LOG_RECORD_SENSORS ||
       FlightLog_Read32(packet + 4) == 0u ||
       FlightLog_Crc16(packet, 62u) != (uint16_t)(packet[62] | (packet[63] << 8)))
     return false;

@@ -25,6 +25,7 @@ static uint8_t configuration[64];
 static uint16_t count, head;
 static uint32_t session, overwritten, last_sample, transfer_id, last_request;
 static bool recording, transferring;
+static bool sensor_capture;
 static uint32_t blob_crc;
 /* Capture full floats during flight. Only encode compact data after disarm. */
 static uint16_t wire_record_size = FLIGHT_RECORDER_RECORD_SIZE;
@@ -192,6 +193,7 @@ void FlightRecorder_EncodeLiveSample(const uint8_t config[64],
 
 void FlightRecorder_Begin(const uint8_t config[64], uint32_t now)
 {
+  sensor_capture = false;
   has_flight = true;
   FlightRecorder_CancelTransfer();
   wire_record_size = FLIGHT_RECORDER_RECORD_SIZE;
@@ -205,10 +207,20 @@ void FlightRecorder_Begin(const uint8_t config[64], uint32_t now)
   recording = true;
 }
 
+void FlightRecorder_BeginSensorCapture(const uint8_t config[64], uint32_t now)
+{
+  FlightRecorder_Begin(config, now);
+  sensor_capture = true;
+  write16(header + 16, FLIGHT_RECORDER_SENSOR_INTERVAL_MS);
+  last_sample = now - FLIGHT_RECORDER_SENSOR_INTERVAL_MS;
+}
+
 void FlightRecorder_Record(const FlightRecorderRecord_t *record, bool force)
 {
+  const uint32_t interval_ms = sensor_capture
+      ? FLIGHT_RECORDER_SENSOR_INTERVAL_MS : FLIGHT_RECORDER_INTERVAL_MS;
   if (!recording || record == NULL ||
-      (!force && record->timestamp_ms - last_sample < FLIGHT_RECORDER_INTERVAL_MS))
+      (!force && record->timestamp_ms - last_sample < interval_ms))
     return;
   last_sample = record->timestamp_ms;
   records[head] = *record;
@@ -221,8 +233,8 @@ void FlightRecorder_End(uint8_t reason, uint16_t error, uint8_t hal_status, uint
 {
   if (!recording) return;
   recording = false;
-  /* Bits 2/3 record gyro damping/automatic hover, including compact downloads. */
-  write16(header + 6, (overwritten > 0u ? 1u : 0u) | 4u | 8u);
+  const uint16_t flags = sensor_capture ? FLIGHT_LOG_FLAG_SENSOR_CAPTURE : (4u | 8u);
+  write16(header + 6, (overwritten > 0u ? 1u : 0u) | flags);
   write16(header + 12, count);
   header[18] = reason;
   header[19] = hal_status;
@@ -285,7 +297,8 @@ void FlightRecorder_LogMessage(uint32_t now, uint16_t code, bool error, const ch
 bool FlightRecorder_Respond(const uint8_t request[64], uint8_t response[64],
                            uint32_t now, bool motors_active)
 {
-  if (!FlightLog_IsRequestValid(request)) return false;
+  if (!FlightLog_IsRequestValid(request) || request[1] == FLIGHT_LOG_RECORD_SENSORS)
+    return false;
   memset(response, 0, 64u);
   response[0] = PACKET_TYPE_LOG_RESPONSE;
   response[2] = FLIGHT_LOG_VERSION;
@@ -311,7 +324,7 @@ bool FlightRecorder_Respond(const uint8_t request[64], uint8_t response[64],
         FlightLog_Write32(header + 44, loop_count);
         write16(header + 48, event_count);
         write16(header + 50, FLIGHT_RECORDER_EVENT_SIZE);
-        select_encoding(request[3]);
+        select_encoding(sensor_capture ? FLIGHT_LOG_PROFILE_FULL : request[3]);
         blob_crc = calculate_crc();
       }
       transfer_id = id;

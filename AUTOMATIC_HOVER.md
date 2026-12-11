@@ -10,9 +10,8 @@ and TAKEOFF. The maximum throttle also bounds the initial liftoff search.
 - The initial ramp starts at arm throttle. No usable SRF05 height below this
   aircraft's approximately 8 cm reporting threshold is expected. The existing
   time limits and maximum throttle still bound this phase.
-- TAKEOFF starts the fusion estimator from its pre-arm reference. The
-  calculated height and speed feed the controller through takeoff, hover
-  and landing.
+- TAKEOFF starts the SRF05 altitude estimator. Valid estimates derived from
+  tilt-compensated echoes feed the controller through takeoff, hover and landing.
 - Liftoff requires a fused rise of 5 cm held for 150 ms across at least
   three control updates.
 - At confirmation, the average applied motor command seeds the hover estimate.
@@ -33,7 +32,8 @@ and TAKEOFF. The maximum throttle also bounds the initial liftoff search.
   for logging; a new start/takeoff learns again. Nothing is written to flash.
 
 The takeoff timeout landing option controls the liftoff and target-settle
-timeouts. The controller uses the fused estimate throughout flight.
+timeouts. Loss of a usable fused height during automatic altitude control
+starts gradual throttle-down from the applied collective.
 LAND, DISARM, heartbeat and maximum-angle behavior remain in place.
 
 This feature controls height and attitude. Horizontal position hold requires

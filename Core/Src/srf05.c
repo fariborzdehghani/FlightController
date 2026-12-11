@@ -5,6 +5,8 @@
 #define SRF05_MIN_TRIGGER_PERIOD_MS  50u
 #define SRF05_DEFAULT_TIMEOUT_MS     60u
 #define SRF05_US_PER_CM              58.0f
+/* Allow 1 ms tick quantization and capture callback latency. */
+#define SRF05_PULSE_TIMING_TOLERANCE_US 2000.0f
 
 typedef enum {
   SRF05_CAPTURE_IDLE = 0,
@@ -20,6 +22,7 @@ static volatile SRF05_CaptureState_t capture_state = SRF05_CAPTURE_IDLE;
 static volatile uint64_t rising_capture;
 static volatile uint32_t timer_overflows;
 static volatile uint64_t pulse_ticks;
+static volatile uint32_t rising_capture_ms;
 static volatile uint32_t capture_complete_ms;
 
 static uint8_t has_triggered;
@@ -262,6 +265,7 @@ HAL_StatusTypeDef SRF05_ReadMeasurement(float *distance_cm,
 measurement_complete:
   ;
   const uint64_t measured_ticks = pulse_ticks;
+  const uint32_t rising_ms = rising_capture_ms;
   const uint32_t completed_ms = capture_complete_ms;
   capture_state = SRF05_CAPTURE_IDLE;
 
@@ -276,6 +280,10 @@ measurement_complete:
   }
 
   const float echo_time_us = (float)measured_ticks * config.timer_tick_us;
+  const float elapsed_us = (float)(completed_ms - rising_ms) * 1000.0f;
+  if (fabsf(echo_time_us - elapsed_us) > SRF05_PULSE_TIMING_TOLERANCE_US) {
+    return HAL_ERROR;
+  }
   const float measured_distance_cm = echo_time_us / SRF05_US_PER_CM;
 
   if (!isfinite(measured_distance_cm) ||
@@ -340,11 +348,12 @@ void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim) {
 
   const uint32_t capture_flags = srf05_capture_flag(config.captureChannel) |
                                  srf05_overcapture_flag(config.captureChannel);
-  const uint32_t pending_capture = __HAL_TIM_GET_FLAG(htim, capture_flags);
+  const uint32_t pending_capture = htim->Instance->SR & capture_flags;
   const uint32_t captured =
       HAL_TIM_ReadCapturedValue(htim, config.captureChannel);
   /* HAL clears CCxIF before this callback. A new CCxIF means CCR was replaced
-   * after that clear; in that case hardware need not set CCxOF. */
+   * after that clear; in that case hardware need not set CCxOF. Test either
+   * flag independently because __HAL_TIM_GET_FLAG requires all mask bits. */
   if (pending_capture != RESET || __HAL_TIM_GET_FLAG(htim,
                         srf05_overcapture_flag(config.captureChannel)) != RESET) {
     srf05_stop_capture();
@@ -357,6 +366,7 @@ void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim) {
 
   if (capture_state == SRF05_CAPTURE_RISING) {
     rising_capture = captured_ticks;
+    rising_capture_ms = HAL_GetTick();
     capture_state = SRF05_CAPTURE_FALLING;
     __HAL_TIM_SET_CAPTUREPOLARITY(htim, config.captureChannel,
                                   TIM_INPUTCHANNELPOLARITY_FALLING);

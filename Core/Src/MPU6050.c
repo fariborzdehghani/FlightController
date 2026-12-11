@@ -246,6 +246,63 @@ static void MPU6050_GetAccelerometerAngles(double acceleration_x,
   *pitch = atan2(-acceleration_x, acceleration_z) * RAD_TO_DEG;
 }
 
+/* A controller reset can leave the powered IMU holding SDA low mid-byte. */
+static HAL_StatusTypeDef MPU6050_ClearStuckBus(I2C_HandleTypeDef *i2c)
+{
+  if (i2c->Instance != I2C1 ||
+      HAL_GPIO_ReadPin(MPU6050_SDA_GPIO_Port, MPU6050_SDA_Pin) == GPIO_PIN_SET ||
+      HAL_GPIO_ReadPin(MPU6050_SCL_GPIO_Port, MPU6050_SCL_Pin) == GPIO_PIN_RESET)
+  {
+    return HAL_OK;
+  }
+
+  HAL_StatusTypeDef status = HAL_I2C_DeInit(i2c);
+  if (status != HAL_OK) return status;
+
+  GPIO_TypeDef *const port = MPU6050_SCL_GPIO_Port;
+  const uint16_t scl = MPU6050_SCL_Pin;
+  const uint16_t sda = MPU6050_SDA_Pin;
+  HAL_GPIO_WritePin(port, scl | sda, GPIO_PIN_SET);
+  GPIO_InitTypeDef gpio = {
+      .Pin = scl | sda, .Mode = GPIO_MODE_OUTPUT_OD,
+      .Pull = GPIO_NOPULL, .Speed = GPIO_SPEED_FREQ_LOW};
+  HAL_GPIO_Init(port, &gpio);
+
+  for (unsigned pulse = 0U; pulse < 9U &&
+       HAL_GPIO_ReadPin(port, sda) == GPIO_PIN_RESET; ++pulse)
+  {
+    HAL_GPIO_WritePin(port, scl, GPIO_PIN_RESET);
+    HAL_Delay(1U);
+    HAL_GPIO_WritePin(port, scl, GPIO_PIN_SET);
+    HAL_Delay(1U);
+    if (HAL_GPIO_ReadPin(port, scl) == GPIO_PIN_RESET) break;
+  }
+
+  if (HAL_GPIO_ReadPin(port, scl) == GPIO_PIN_SET &&
+      HAL_GPIO_ReadPin(port, sda) == GPIO_PIN_SET)
+  {
+    /* Send STOP with both lines open-drain before returning them to I2C1. */
+    HAL_GPIO_WritePin(port, scl, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(port, sda, GPIO_PIN_RESET);
+    HAL_Delay(1U);
+    HAL_GPIO_WritePin(port, scl, GPIO_PIN_SET);
+    HAL_Delay(1U);
+    HAL_GPIO_WritePin(port, sda, GPIO_PIN_SET);
+    HAL_Delay(1U);
+  }
+
+  status = HAL_I2C_Init(i2c);
+  if (status != HAL_OK) return status;
+  if (HAL_GPIO_ReadPin(port, scl) == GPIO_PIN_RESET ||
+      HAL_GPIO_ReadPin(port, sda) == GPIO_PIN_RESET)
+  {
+    LogError(2003, "MPU6050 I2C1 bus remains stuck after clock recovery");
+    return HAL_ERROR;
+  }
+  LogInformation(1001, "MPU6050 I2C1 bus recovered");
+  return HAL_OK;
+}
+
 HAL_StatusTypeDef MPU6050_Init(I2C_HandleTypeDef *i2c)
 {
   if (i2c == NULL)
@@ -266,8 +323,9 @@ HAL_StatusTypeDef MPU6050_Init(I2C_HandleTypeDef *i2c)
   AccelGateY = (MPU6050_AccelGate_t){0};
 #endif
 
-  HAL_StatusTypeDef status =
-      HAL_I2C_IsDeviceReady(i2c, MPU6050_ADDR, 5U, i2c_timeout);
+  HAL_StatusTypeDef status = MPU6050_ClearStuckBus(i2c);
+  if (status != HAL_OK) return status;
+  status = HAL_I2C_IsDeviceReady(i2c, MPU6050_ADDR, 5U, i2c_timeout);
   HAL_Delay(100U);
   if (status != HAL_OK)
   {

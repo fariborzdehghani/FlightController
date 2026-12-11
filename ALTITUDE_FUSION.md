@@ -1,20 +1,16 @@
-# Flight-control altitude fusion
+# SRF05 altitude estimation
 
-The four-state Kalman filter in [AltitudeFusion.c](Core/Modules/Src/AltitudeFusion.c)
-estimates height, vertical speed, residual IMU acceleration bias and BMP280 height
-bias. It combines MPU6050 acceleration projected in the firmware's MPU frame,
-tilt-compensated SRF05 range and pressure height relative to ARM. It is the
-sole source of altitude and vertical speed for takeoff, hover and landing.
+The standard firmware derives altitude and vertical speed from SRF05 echoes.
+The filter in [AltitudeFusion.c](Core/Modules/Src/AltitudeFusion.c) corrects both
+estimates using tilt-compensated range and predicts at constant vertical
+speed between echoes. The MPU6050 still supplies attitude for tilt
+compensation and stabilization. The BMP280 remains a separate
+diagnostic trace referenced to ARM.
 
 ## Firmware and DroneLogger
 
-The firmware captures a pre-arm acceleration zero from 64 consecutive
-stationary IMU samples and a trimmed mean of five to seven recent pressure readings. ARM freezes both
-references. Prediction starts on TAKEOFF or on the first manual-throttle
-activation. LAND continues the same estimate. Disarm resets it before the next
-preflight. Without a fresh pressure reference the BMP280 update is unavailable.
-Without a calibrated and fresh IMU the filter predicts at constant speed with
-increased process uncertainty.
+Prediction starts on TAKEOFF or on the first manual-throttle activation.
+LAND continues the same estimate. Disarm resets it before the next preflight.
 
 Measure the vertical distance from the SRF05 face to the takeoff surface with
 the aircraft resting level. Pass that distance in metres as
@@ -25,45 +21,51 @@ Without a measured offset the filter uses tilt-compensated range, keeping
 the historical height reference for configured targets and landing.
 A flat, unchanged surface beneath the aircraft is part of the measurement model.
 
-In DroneLogger, select **Full precision + sensor traces** to see the
-configured target, raw SRF05 echoes, and calculated fusion altitude.
-The sample inspector also shows the controller's moving PID setpoint.
-Full-precision serial capture also records fusion. Format 11 identifies
-active fusion and records height, velocity, uncertainty, status, sensor
-decisions and the pressure input timestamp. DroneLogger reads older formats,
-including format 10 shadow logs. Compact downloads carry format 9. The 104 KiB
-sample budget holds 443 records. The radio bridge uses the same 64-byte packets.
+In DroneLogger, select **Full precision + sensor traces** and open the
+**Altitude** plot. **Raw SRF05** shows measured range, including echoes rejected
+by the estimator. **Fusion altitude** shows the filtered SRF05-based height.
+The sample inspector shows the raw echo, accept/reject decision, age of the
+last accepted echo, and controller PID setpoint. Format 11 preserves those
+fields in downloads and full-precision serial logs. Compare raw range against
+an independently measured distance to assess absolute accuracy.
 
-## Starting parameters
+## SRF05 filtering
 
 | Input or policy | Starting value and purpose |
 | --- | --- |
-| IMU prediction | 80 ms causal low-pass time constant, 40 ms maximum sample age, 2 m/s² acceleration uncertainty with a usable IMU and 4 m/s² in constant-speed prediction. A prediction gap over 100 ms increases uncertainty and skips integration over the missing interval. |
-| Bias random walks | 0.25 (m/s²)/√s for acceleration and 0.02 m/√s for pressure height. The BMP280 update changes its own bias only with a fresh, low-uncertainty sonar reference. |
-| SRF05 validation | Driver range 8–400 cm, minimum tilt scale 0.80, normal 3.5σ and 30 cm innovation gates. The recovery gate is at most 30 cm for a local track or during acquisition/landing and 22 cm for a different track during the rest of the flight. Sonar corrections are limited to 8 cm normally and 4 cm during recovery. |
+| Prediction | Constant speed between accepted echoes. A prediction gap over 100 ms increases uncertainty and skips integration over the missing interval. |
+| SRF05 validation | Driver range 8–400 cm, minimum tilt scale 0.80, normal 3.5σ and 30 cm innovation gates. Recovery after a stale track requires an echo within 25 cm of the last accepted height and at most 30 cm from the prediction. Sonar corrections are limited to 8 cm normally and 4 cm during recovery. |
+| Isolated echoes during tracking | Project up to five accepted echoes from the 300 ms leading up to the last good echo to the time of the new echo using estimated vertical speed. Once the history contains three echoes, reject a new echo that disagrees with their median. The gate starts at 6 cm and widens with vertical speed and the age of the last accepted echo. The Kalman update uses the new echo only. |
 | SRF05 confirmation | Typically three consistent echoes across at least 100 ms. A tight near-ground first track or a return close to a recent anchor can qualify with two across at least 45 ms. Above 45 ms observation delay, an echo is too old. For shorter delays the residual uses a constant-speed time projection and the update uses a higher measurement variance. |
-| BMP280 validation | A scheduled read at least 100 ms after the previous one, including equal measurements from different reads. Pressure height uses 0.50 m standard deviation normally and 0.28 m during aiding, with robust weighting above 2.5σ. During aiding, errors above 0.90 m are rejected and each pressure update can change height by at most 8 cm and speed by 0.24 m/s. Pressure bias stays fixed. The timestamp identifies the driver read. The existing normal-mode driver has no hardware conversion ID. [Bosch BMP280 datasheet](https://www.bosch-sensortec.com/media/boschsensortec/downloads/datasheets/bst-bmp280-ds001.pdf) |
 
-## Direct altitude control
+## Altitude control
 
-With height control enabled, acquisition publishes the current fused height
-and speed to the controller every cycle. Sensor correction gates still
-protect the estimator. Sonar age, barometer freshness, covariance and
-fusion status are diagnostics. They do not pause altitude control or
-replace the estimate with a cached altitude.
+The controller uses the predicted estimate between accepted echoes. After
+the 300 ms fresh echo window, a track with at least three accepted echoes
+can guide altitude control for up to 500 ms after the last accepted echo.
+This extension requires an estimated height uncertainty of at most 20 cm
+and speed uncertainty of at most 0.50 m/s. A rejected echo leaves the last
+accepted timestamp running toward expiry. The altitude PID uses the
+estimated vertical speed for damping when speed is valid. During the
+extension it holds the integral and pauses hover learning and takeoff
+settling. The transition to FLYING requires the fused altitude to settle
+at the configured target with recent echo support.
 
-Liftoff uses a 5 cm rise from the fusion reference for 150 ms across
-at least three control updates. The moving PID setpoint then approaches the
-configured target at 20 cm/s. The D term uses the signed fused vertical
-speed converted to cm/s. A controlled LAND slews toward the existing 12 cm
+Liftoff uses a valid 5 cm rise from the fusion reference for 150 ms across
+at least three control updates. Below the SRF05's approximately 8 cm reporting
+threshold, missing echoes are expected and the bounded takeoff ramp can continue.
+The moving PID setpoint then approaches the configured target at 20 cm/s.
+A controlled LAND slews toward the existing 12 cm
 threshold at 10 cm/s before gradual throttle-down. Configured motor limits,
 takeoff timeouts, descent timeout, attitude limit, heartbeat and DISARM
-remain in the control path.
+remain in the control path. Loss of valid height during automatic altitude
+control starts the existing gradual throttle-down from the applied collective.
 
-Host tests simulate reaching an 80 cm target with no sonar, holding it
-after pressure loss even when the fusion status is INVALID, and starting
-controlled descent. They also cover the no-rise takeoff timeout.
-On-aircraft operation has not been tested for this change.
+Host tests simulate reaching an 80 cm target with disagreeing MPU6050 and
+BMP280 inputs, tracking through an isolated false echo, and switching to
+throttle-down after loss of usable SRF05 height during hover or controlled
+descent. They also cover the initial absence of usable echoes and the
+no-rise takeoff timeout.
 
 ## Replay and host build
 
@@ -76,7 +78,8 @@ ctest --test-dir build/altitude-fusion/host -C Release --output-on-failure
 python tests/altitude_fusion/replay.py "$env:USERPROFILE\Desktop\flight_controller_altitude_fusion_agent.zip" --executable build/altitude-fusion/host/Release/altitude_fusion_replay.exe --output build/altitude-fusion/replay-coast --plot --previous-policy
 ```
 
-The replay also accepts a DroneLogger `samples.csv`. The chart requires
+The replay reproduces the historical IMU, BMP280 and SRF05 fusion and also
+accepts a DroneLogger `samples.csv`. The chart requires
 Matplotlib. Omit `--plot` for a CSV using only the Python standard library.
 Pass `--offset-m` only when the physical offset is known. Replay outcomes for
 the supplied takeoff approximate startup with 0.883 g stationary acceleration
@@ -84,8 +87,7 @@ and a zero reference for the already-relative pressure series. The older
 recording contains neither the actual pre-arm window nor BMP280 sample
 timestamps. Its pressure observations are spaced at least 100 ms apart in
 the replay. Causal prefixes are compared against the full replay by the
-runner. Replay quality flags describe estimator diagnostics for the policies used
-in earlier builds. The current controller uses the calculated height and speed.
+runner. Replay uses the synthetic starting references described above.
 
 The replay reconstructed a height eligible for control in 176 of 186
 samples, including all 75 samples previously marked invalid in orange from
@@ -96,12 +98,7 @@ recorded controller to 107.8 cm. The revised final height was 55.52 cm with
 height measurement.
 
 The native tests cover stationary tilt, synthetic motion, missing sensors,
-false echoes, reacquisition, timestamps and covariance stability. They exercise
-the actual acquisition and flight-control modules with simulated sensor and
-motor interfaces through takeoff, hover, a controlled landing request and loss of
-sonar during hover or descent. Tests verified that pressure aiding could
-keep an airborne controller active, could not confirm liftoff, and yielded
-to the existing fallback when pressure became stale or the sonar timeout
-elapsed. All four STM32 CMake presets passed. The desktop decoded firmware-produced v8–v11 downloads and
-v7, v8, v10 and v11 live frames. On-aircraft height accuracy, loop timing
-and flight behavior are still unmeasured.
+false echoes, reacquisition, delayed measurements and covariance stability.
+The host flight-control tests use the actual acquisition and control modules
+with simulated sensor and motor interfaces. On-aircraft height accuracy,
+loop timing and flight behavior are still unmeasured.

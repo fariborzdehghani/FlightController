@@ -31,8 +31,9 @@ HAL_StatusTypeDef SRF05_Init(SRF05_Config_t config);
  * Both HAL timer callbacks are implemented by this module. */
 HAL_StatusTypeDef SRF05_StartMeasurement(void);
 /* HAL_TIMEOUT also rejects pulses completed at/after the measurement deadline.
- * HAL_ERROR rejects capture overruns and out-of-range pulses. Output arguments
- * are written only on HAL_OK; sample_time_ms is the capture callback timestamp. */
+ * HAL_ERROR rejects capture overruns, inconsistent pulse timing and
+ * out-of-range pulses. Outputs are written only on HAL_OK; sample_time_ms
+ * is the capture callback timestamp. */
 HAL_StatusTypeDef SRF05_ReadMeasurement(float *distance_cm,
                                         uint32_t *sample_time_ms);
 void SRF05_CancelMeasurement(void);

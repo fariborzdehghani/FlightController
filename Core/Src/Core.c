@@ -319,7 +319,8 @@ void Core_loop(void)
   if (hardware_ready)
   {
     const uint8_t allow_reacquisition =
-        FlightControl_IsLanding() || FlightControl_IsAcquiringTakeoffHeight();
+        FlightControl_IsLanding() || FlightControl_IsAcquiringTakeoffHeight() ||
+        Logger_IsSensorCaptureActive();
     const SensorAcquisitionResult_t sensor_result =
         SensorAcquisition_Update(allow_reacquisition);
     flightData = SensorAcquisition_GetFlightData();
@@ -327,6 +328,7 @@ void Core_loop(void)
     {
       Core_EnterFault(AppError_GetMessage());
     }
+    Logger_UpdateSensorCapture();
   }
 
   if (droneState.state == DRONE_STATE_ARMED ||
@@ -408,7 +410,7 @@ void HandlePackage(const uint8_t *data, uint8_t length)
    * downloaded over the radio. The log handler still rejects active motors. */
   if (!remote_commands_enabled &&
       !(droneState.state == DRONE_STATE_FAULT && length == PACKET_LENGTH &&
-        FlightLog_IsRequestValid(data)))
+        FlightLog_IsRequestValid(data) && data[1] != FLIGHT_LOG_RECORD_SENSORS))
   {
     return;
   }
@@ -416,16 +418,32 @@ void HandlePackage(const uint8_t *data, uint8_t length)
   switch (data[0])
   {
   case PACKET_TYPE_LOG_REQUEST:
+  {
     if (length != 64u || Core_MotorsActive() || log_radio_tx_active) return;
-    if (FlightLog_IsRequestValid(data) && data[1] == FLIGHT_LOG_BEGIN)
-      Logger_PrepareDownload();
-    if (FlightRecorder_Respond(data, log_response, HAL_GetTick(), false))
+    const uint32_t now = HAL_GetTick();
+    bool response_ready;
+    if (data[1] == FLIGHT_LOG_RECORD_SENSORS)
+    {
+      const bool can_start = hardware_ready && SENSOR_MPU6050_ENABLED &&
+          (droneState.state == DRONE_STATE_INIT || droneState.state == DRONE_STATE_CONFIGURED);
+      Logger_RespondSensorCapture(data, log_response, now, can_start);
+      response_ready = true;
+    }
+    else
+    {
+      const bool capturing = Logger_IsSensorCaptureActive();
+      if (data[1] == FLIGHT_LOG_BEGIN && !capturing)
+        Logger_PrepareDownload();
+      response_ready = FlightRecorder_Respond(data, log_response, now, capturing);
+    }
+    if (response_ready)
     {
       log_response_uart = packet_from_uart;
       log_response_pending = 1u;
       log_response_queued_at = HAL_GetTick();
     }
     break;
+  }
 
   case PACKET_TYPE_CONFIGURATION:
   {
@@ -578,6 +596,12 @@ void HandlePackage(const uint8_t *data, uint8_t length)
       break;
     }
 
+    if (Logger_IsSensorCaptureActive())
+    {
+      LogError(2002, "Finish sensor recording before sending motor commands");
+      break;
+    }
+
     if (data[1] == CONTROL_COMMAND_LAND)
     {
       FlightControl_RequestLanding();
@@ -635,7 +659,7 @@ void HandlePackage(const uint8_t *data, uint8_t length)
         break;
       }
 
-      if (SENSOR_MPU6050_ENABLED && (SENSOR_SRF05_ENABLED || SENSOR_BMP280_ENABLED))
+      if (SENSOR_MPU6050_ENABLED && SENSOR_SRF05_ENABLED)
       {
         FlightControl_BeginTakeoff();
         last_update_time = HAL_GetTick();
@@ -643,11 +667,11 @@ void HandlePackage(const uint8_t *data, uint8_t length)
         Logger_BeginFlight();
         LogInformation(
             1001,
-            "TAKEOFF started: bounded ramp, then gradual altitude climb");
+            "TAKEOFF started: SRF05 altitude reference");
       }
       else
       {
-        LogError(2002, "TAKEOFF requires MPU6050 and a height sensor");
+        LogError(2002, "TAKEOFF requires MPU6050 and SRF05");
       }
       break;
     }

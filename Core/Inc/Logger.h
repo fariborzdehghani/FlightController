@@ -4,6 +4,7 @@
 #include "main.h"
 #include "AttitudeTrace.h"
 #include "Srf05Trace.h"
+#include <stdbool.h>
 
 typedef struct {
     float roll;
@@ -51,5 +52,9 @@ void Logger_EndFlight(uint8_t reason, uint16_t error, uint8_t hal_status, uint8_
 void Logger_SetLiveSerial(uint8_t enabled);
 void Logger_SetLoopTiming(float dt_ms);
 void Logger_PrepareDownload(void);
+bool Logger_IsSensorCaptureActive(void);
+void Logger_UpdateSensorCapture(void);
+void Logger_RespondSensorCapture(const uint8_t request[64], uint8_t response[64],
+                                 uint32_t now, bool can_start);
 
 #endif /* __LOGGER_H */

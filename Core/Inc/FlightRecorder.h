@@ -9,6 +9,7 @@
 #define FLIGHT_RECORDER_CAPACITY ((104u * 1024u) / FLIGHT_RECORDER_RECORD_SIZE)
 /* Capture each typical 15 ms control update, with a 100 Hz upper bound. */
 #define FLIGHT_RECORDER_INTERVAL_MS 10u
+#define FLIGHT_RECORDER_SENSOR_INTERVAL_MS 20u
 #define FLIGHT_RECORDER_HEADER_SIZE 64u
 #define FLIGHT_RECORDER_RECORD_SIZE 240u
 #define FLIGHT_RECORDER_FORMAT_VERSION 11u
@@ -25,6 +26,8 @@
 #define FLIGHT_LOG_STOP_LINK_TIMEOUT 2u
 #define FLIGHT_LOG_STOP_FAULT 3u
 #define FLIGHT_LOG_STOP_SNAPSHOT 4u
+#define FLIGHT_LOG_STOP_SENSOR_COMPLETE 5u
+#define FLIGHT_LOG_FLAG_SENSOR_CAPTURE 16u
 
 typedef struct
 {
@@ -49,6 +52,7 @@ typedef struct
 } FlightRecorderRecord_t;
 
 void FlightRecorder_Begin(const uint8_t configuration[64], uint32_t now);
+void FlightRecorder_BeginSensorCapture(const uint8_t configuration[64], uint32_t now);
 void FlightRecorder_Record(const FlightRecorderRecord_t *record, bool force);
 void FlightRecorder_End(uint8_t reason, uint16_t error, uint8_t hal_status, uint32_t now);
 bool FlightRecorder_IsRecording(void);

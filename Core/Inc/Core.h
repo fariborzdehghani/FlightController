@@ -92,10 +92,11 @@ typedef struct {
     double roll_rate_dps;      // Gyroscope Y: same axis as roll_deg
     double pitch_rate_dps;     // Gyroscope X: same axis as pitch_deg
     double Vz;                 // Estimated world Z-axis velocity in m/s (positive upward)
-    uint8_t Vz_valid;          // 1 when the controller publishes fused vertical speed
+    uint8_t Vz_valid;          // 1 when fused vertical speed is usable by the controller
     double fly_altitude;       // Current altitude read from barometer
     double takeoff_altitude;   // Current fused altitude in cm
-    uint8_t takeoff_altitude_available; // 1 when the controller publishes fused altitude
+    uint8_t takeoff_altitude_available; // 1 when fused altitude is usable by the controller
+    uint8_t takeoff_altitude_coasting;  // 1 when prediction extends beyond the fresh echo window
     AttitudeTrace_t attitude_trace;
     Srf05Trace_t srf05_trace;
 } FlightData_t;
