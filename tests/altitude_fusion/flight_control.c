@@ -147,9 +147,10 @@ static void StartTakeoff(void)
   droneState.state = DRONE_STATE_TAKEOFF;
 }
 
-static void TestSrf05Flight(bool land_first)
+static void TestSrf05Flight(bool land_first, bool disable_loss_landing)
 {
   StartTakeoff();
+  Config.disableAltitudeLossLanding = disable_loss_landing;
   sonar_enabled = true;
   /* The other sensors disagree deliberately throughout takeoff and hover. */
   acceleration_ms2 = 0.6;
@@ -189,8 +190,72 @@ static void TestSrf05Flight(bool land_first)
   assert(flightData.takeoff_altitude_coasting && last_log.altitude_control_active);
   for (unsigned i = 0; i < 20; ++i) Step();
   assert(!flightData.takeoff_altitude_available && !flightData.Vz_valid);
+  if (disable_loss_landing && !land_first)
+  {
+    assert(!FlightControl_IsLanding() && !last_log.altitude_control_active);
+    const double held = Motors_Speed.front_left;
+    for (unsigned i = 0; i < 50; ++i)
+    {
+      Step();
+      assert(!FlightControl_IsLanding() && Motors_Speed.front_left == held);
+    }
+    sonar_enabled = true;
+    height_m = 0.74;
+    for (unsigned i = 0; i < 100 && !last_log.altitude_control_active; ++i) Step();
+    assert(last_log.altitude_control_active && !FlightControl_IsLanding());
+    assert(fabs(Motors_Speed.front_left - held) <= Config.takeoffThrottleRampPerSecond * 0.01);
+
+    /* Manual takeover during another dropout must cancel automatic recovery. */
+    for (unsigned i = 0; i < 100; ++i) Step();
+    sonar_enabled = false;
+    for (unsigned i = 0; i < 60; ++i) Step();
+    assert(!flightData.takeoff_altitude_available && !last_log.altitude_control_active);
+    const double manual = Motors_Speed.front_left + 1.0;
+    assert(FlightControl_AdjustThrottle(1));
+    sonar_enabled = true;
+    for (unsigned i = 0; i < 100; ++i) Step();
+    assert(flightData.takeoff_altitude_available && FlightControl_IsManualThrottle());
+    assert(!last_log.altitude_control_active && !FlightControl_IsLanding());
+    assert(fabs(Motors_Speed.front_left - manual) < 0.0001);
+    return;
+  }
   assert(FlightControl_IsLanding() && !last_log.altitude_control_active);
   assert(last_log.altitude_p == 0.0f && last_log.altitude_d == 0.0f);
+}
+
+static void TestAltitudeLossDuringClimb(bool disable_timeout)
+{
+  StartTakeoff();
+  Config.disableAltitudeLossLanding = 1U;
+  Config.disableSrf05Failsafe = disable_timeout;
+  sonar_enabled = true;
+  height_m = 0.10;
+  for (unsigned i = 0; i < 100; ++i) Step();
+  assert(last_log.altitude_control_active && droneState.state == DRONE_STATE_TAKEOFF);
+  sonar_enabled = false;
+  double applied = 0.0;
+  for (unsigned i = 0; i < 70 && flightData.takeoff_altitude_available; ++i)
+  {
+    applied = Motors_Speed.front_left;
+    Step();
+  }
+  assert(!flightData.takeoff_altitude_available && !last_log.altitude_control_active);
+  assert(!FlightControl_IsAcquiringTakeoffHeight());
+  const double target = last_log.altitude_target;
+  for (unsigned i = 0; i < 1500 && !FlightControl_IsLanding(); ++i)
+  {
+    Step();
+    assert(last_log.altitude_target == target && !last_log.altitude_control_active);
+    assert(last_log.altitude_p == 0 && last_log.altitude_i == 0 && last_log.altitude_d == 0);
+    assert(fabs(Motors_Speed.front_left - applied) < 0.0001);
+  }
+  assert(FlightControl_IsLanding() == !disable_timeout);
+  if (disable_timeout)
+  {
+    FlightControl_RequestLanding();
+    Step();
+    assert(FlightControl_IsLanding() && Motors_Speed.front_left < applied);
+  }
 }
 
 static void TestUnconfirmedTakeoff(void)
@@ -293,13 +358,17 @@ static void TestYawCorrectionDirection(void)
 
 int main(void)
 {
-  TestSrf05Flight(false);
-  TestSrf05Flight(true);
+  TestSrf05Flight(false, false);
+  TestSrf05Flight(true, false);
+  TestSrf05Flight(false, true);
+  TestSrf05Flight(true, true);
+  TestAltitudeLossDuringClimb(false);
+  TestAltitudeLossDuringClimb(true);
   TestUnconfirmedTakeoff();
   TestTakeoffTimeout();
   TestSrf05TriggerSpacing();
   TestDisarmedAltitude();
   TestYawCorrectionDirection();
-  puts("SRF05 controls takeoff, hold and landing, with throttle-down after loss.");
+  puts("SRF05 altitude loss landing, throttle hold, recovery and takeoff timeouts passed.");
   return 0;
 }

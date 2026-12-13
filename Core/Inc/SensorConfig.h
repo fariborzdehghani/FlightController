@@ -40,6 +40,17 @@
 #define MPU6050_ACCEL_CONFIG_VALUE 0x10u
 #define MPU6050_ACCEL_SCALE_LSB_PER_G 4096.0
 
+/* Temporary test: still measure the stationary gyro offsets at boot.
+ * Set to 1u to subtract them from subsequent X/Y/Z readings again. */
+#ifndef MPU6050_STARTUP_GYRO_OFFSET_ENABLED
+#define MPU6050_STARTUP_GYRO_OFFSET_ENABLED 0u
+#endif
+
+#if (MPU6050_STARTUP_GYRO_OFFSET_ENABLED != 0u) && \
+    (MPU6050_STARTUP_GYRO_OFFSET_ENABLED != 1u)
+#error "MPU6050_STARTUP_GYRO_OFFSET_ENABLED must be 0 or 1"
+#endif
+
 /* MPU attitude filtering. These settings also accept compiler -D overrides.
  * Set rejection to 0u to restore the original accelerometer correction path.
  */

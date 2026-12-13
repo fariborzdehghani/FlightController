@@ -171,9 +171,7 @@ static double MPU6050_FilterAngle(Kalman_t *kalman,
    */
   Kalman_UpdateAngle(kalman, predicted_angle + innovation, gyro_rate, dt,
                      correct_angle, trace);
-  /* Startup calibration already removes the static gyro offset. Prevent
-   * rejected/contaminated corrections from leaving a large integration bias.
-   */
+  /* Limit the filter's learned bias independently of startup calibration. */
   kalman->bias = fmax(-MPU6050_KALMAN_BIAS_LIMIT_DPS,
                       fmin(MPU6050_KALMAN_BIAS_LIMIT_DPS, kalman->bias));
   const double unwrapped_angle = kalman->angle;
@@ -603,7 +601,9 @@ HAL_StatusTypeDef MPU6050_Calibrate(void)
   MPU6050_ResetKalman(&KalmanY, initial_pitch);
   MPU6050_timer = HAL_GetTick();
   mpu_ready = 1U;
-  LogInformation(1001, "MPU6050 stationary calibration completed");
+  LogInformation(1001, MPU6050_STARTUP_GYRO_OFFSET_ENABLED
+      ? "MPU6050 stationary calibration completed"
+      : "MPU6050 stationary calibration completed, startup gyro offset subtraction disabled");
 
   return HAL_OK;
 }
@@ -639,12 +639,15 @@ HAL_StatusTypeDef MPU6050_ReadAll(MPU6050_t *data)
   data->Ay_ms = data->Ay * 9.80665;
   data->Az_ms = data->Az * 9.80665;
 
-  data->Gx = data->Gyro_X_RAW / MPU6050_GYRO_SCALE_LSB_PER_DPS -
-             gyro_x_bias_dps;
-  data->Gy = data->Gyro_Y_RAW / MPU6050_GYRO_SCALE_LSB_PER_DPS -
-             gyro_y_bias_dps;
-  data->Gz = data->Gyro_Z_RAW / MPU6050_GYRO_SCALE_LSB_PER_DPS -
-             gyro_z_bias_dps;
+  data->Gx = data->Gyro_X_RAW / MPU6050_GYRO_SCALE_LSB_PER_DPS;
+  data->Gy = data->Gyro_Y_RAW / MPU6050_GYRO_SCALE_LSB_PER_DPS;
+  data->Gz = data->Gyro_Z_RAW / MPU6050_GYRO_SCALE_LSB_PER_DPS;
+  if (MPU6050_STARTUP_GYRO_OFFSET_ENABLED)
+  {
+    data->Gx -= gyro_x_bias_dps;
+    data->Gy -= gyro_y_bias_dps;
+    data->Gz -= gyro_z_bias_dps;
+  }
 
   const uint32_t now = HAL_GetTick();
   double dt = (double)(now - MPU6050_timer) / 1000.0;

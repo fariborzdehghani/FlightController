@@ -21,6 +21,8 @@ static uint8_t liftoff_confirm_samples;
 static double liftoff_confirm_s;
 static uint8_t takeoff_collective_slew_active;
 static uint8_t altitude_control_active;
+static uint8_t altitude_control_paused;
+static double paused_collective;
 static double altitude_target_cm;
 static double takeoff_settled_s;
 static uint8_t landing_active;
@@ -40,6 +42,7 @@ static void FlightControl_ResetTakeoff(void)
   liftoff_confirm_s = 0.0;
   takeoff_collective_slew_active = 0U;
   altitude_control_active = 0U;
+  altitude_control_paused = 0U;
   altitude_target_cm = 0.0;
   takeoff_settled_s = 0.0;
   hover_learning_dwell_s = 0.0;
@@ -54,6 +57,12 @@ static void FlightControl_ResetTakeoff(void)
   landing_reason = APP_ERROR_NONE;
 }
 
+static double FlightControl_AppliedCollective(void)
+{
+  return 0.25 * (Motors_Speed.front_left + Motors_Speed.front_right +
+                 Motors_Speed.back_right + Motors_Speed.back_left);
+}
+
 static void FlightControl_BeginLanding(AppErrorCode_t reason)
 {
   if (landing_active && !landing_descent_active) return;
@@ -64,14 +73,13 @@ static void FlightControl_BeginLanding(AppErrorCode_t reason)
   landing_started_ms = HAL_GetTick();
   /* Continue from the applied collective, including altitude PID and mixer
    * limiting. Substituting a hover estimate could cause a throttle jump. */
-  landing_initial_throttle = 0.25 *
-      (Motors_Speed.front_left + Motors_Speed.front_right +
-       Motors_Speed.back_right + Motors_Speed.back_left);
+  landing_initial_throttle = FlightControl_AppliedCollective();
   landing_initial_output_limit = fmax(
       fmax(Motors_Speed.front_left, Motors_Speed.front_right),
       fmax(Motors_Speed.back_right, Motors_Speed.back_left));
   current_throttle_command = landing_initial_throttle;
   altitude_control_active = 0U;
+  altitude_control_paused = 0U;
   takeoff_collective_slew_active = 0U;
   takeoff_settled_s = 0.0;
   PID_Reset(&pid_altitude);
@@ -137,14 +145,13 @@ uint8_t FlightControl_AdjustThrottle(int8_t direction)
   {
     /* Include the applied altitude correction and mixer limits at takeover.
      * ARM can be followed by this command before the first motor update. */
-    current_throttle_command = 0.25 *
-        (Motors_Speed.front_left + Motors_Speed.front_right +
-         Motors_Speed.back_right + Motors_Speed.back_left);
+    current_throttle_command = FlightControl_AppliedCollective();
     if (droneState.state != DRONE_STATE_FLYING && current_throttle_command == 0.0)
       current_throttle_command = Config.armThrottle;
     manual_throttle_active = 1U;
     SensorAcquisition_SetFlightHeightEnabled(1U);
     altitude_control_active = 0U;
+    altitude_control_paused = 0U;
     takeoff_collective_slew_active = 0U;
     takeoff_settled_s = 0.0;
     PID_Reset(&pid_altitude);
@@ -184,8 +191,7 @@ static void FlightControl_LearnHoverThrottle(double dt)
   hover_learning_dwell_s = steady ? hover_learning_dwell_s + dt : 0.0;
   if (hover_learning_dwell_s < HOVER_LEARN_DWELL_S) return;
 
-  const double applied = 0.25 * (Motors_Speed.front_left +
-      Motors_Speed.front_right + Motors_Speed.back_right + Motors_Speed.back_left);
+  const double applied = FlightControl_AppliedCollective();
   const double filtered = current_throttle_command +
       (applied - current_throttle_command) * dt / (HOVER_LEARN_TIME_CONSTANT_S + dt);
   const double learned = fmax(Config.minThrottle, fmin(Config.maxThrottle,
@@ -227,6 +233,7 @@ void FlightControl_RequestLanding(void)
       landing_active = 1U;
       manual_throttle_active = 0U;
       altitude_control_active = 1U;
+      altitude_control_paused = 0U;
       landing_descent_active = 1U;
       landing_reason = APP_ERROR_NONE;
       landing_started_ms = HAL_GetTick();
@@ -235,9 +242,7 @@ void FlightControl_RequestLanding(void)
               LANDING_DESCENT_RATE_CM_S + LANDING_DESCENT_MARGIN_MS);
       // Absorb the applied altitude correction into the base and start at
       // measured height, avoiding a throttle jump or a continued takeoff climb.
-      current_throttle_command = 0.25 *
-          (Motors_Speed.front_left + Motors_Speed.front_right +
-           Motors_Speed.back_right + Motors_Speed.back_left);
+      current_throttle_command = FlightControl_AppliedCollective();
       altitude_target_cm = flightData.takeoff_altitude;
       takeoff_settled_s = 0.0;
       takeoff_collective_slew_active = 0U;
@@ -345,10 +350,28 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
     return AppError_Set(APP_ERROR_MAXIMUM_FLIGHT_ANGLE, HAL_ERROR);
   }
 
-  /* The takeoff ramp can run while the SRF05 is below its useful range.
-   * During automatic altitude control, loss of a usable estimate needs a landing. */
+  /* Keep the confirmed-liftoff state during a dropout so the open-loop
+   * takeoff ramp cannot restart. An existing LAND must always finish. */
   if (altitude_control_active && !flightData.takeoff_altitude_available)
-    FlightControl_BeginLanding(APP_ERROR_ALTITUDE_UNAVAILABLE);
+  {
+    if (landing_descent_active || !Config.disableAltitudeLossLanding)
+      FlightControl_BeginLanding(APP_ERROR_ALTITUDE_UNAVAILABLE);
+    else if (!altitude_control_paused)
+    {
+      paused_collective = FlightControl_AppliedCollective();
+      altitude_control_paused = 1U;
+      takeoff_settled_s = 0.0;
+      takeoff_collective_slew_active = 0U;
+      LogInformation(1001, "Altitude unavailable: holding throttle without altitude control");
+    }
+  }
+  else if (altitude_control_paused)
+  {
+    altitude_control_paused = 0U;
+    /* Limit the return to the learned baseline plus PID correction. */
+    takeoff_collective_slew_active = 1U;
+    LogInformation(1001, "Altitude restored: resuming altitude control");
+  }
 
   if (droneState.state == DRONE_STATE_TAKEOFF && !landing_active &&
       !manual_throttle_active &&
@@ -420,7 +443,7 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
       const uint8_t attitude_integral_enabled =
           landing_active ? PID_INTEGRAL_HOLD : droneState.state == DRONE_STATE_FLYING;
 
-      /* These rates already have startup bias calibration and the MPU DLPF.
+      /* Use the gyro rates with the configured MPU filtering and offsets.
        * Fusion angle corrections must not be interpreted as physical rotation. */
       roll_modifier = PID_CalculateWithRate(&pid_roll, roll_error,
           flightData.roll_rate_dps, dt, attitude_integral_enabled);
@@ -464,9 +487,7 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
         altitude_target_cm = fmin(flightData.takeoff_altitude, Config.takeoffAltitudeCm);
         takeoff_collective_slew_active = flightData.takeoff_altitude > Config.takeoffAltitudeCm;
         /* Seed the climb from the collective already applied by the mixer. */
-        current_throttle_command = 0.25 *
-            (Motors_Speed.front_left + Motors_Speed.front_right +
-             Motors_Speed.back_right + Motors_Speed.back_left);
+        current_throttle_command = FlightControl_AppliedCollective();
         hover_throttle_estimate = current_throttle_command;
         LogInformation(1001, "Liftoff confirmed: beginning controlled climb");
       }
@@ -478,7 +499,7 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
             Config.takeoffThrottleRampPerSecond * dt);
       }
     }
-    else if (altitude_control_active)
+    else if (altitude_control_active && !altitude_control_paused)
     {
       altitude_target_cm = FlightControl_SlewValue(
           altitude_target_cm,
@@ -486,7 +507,7 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
           (landing_descent_active ? LANDING_DESCENT_RATE_CM_S : TAKEOFF_CLIMB_RATE_CM_S) * dt);
     }
 
-    if (altitude_control_active)
+    if (altitude_control_active && !altitude_control_paused)
     {
       /* Keep P and D active during brief prediction-only intervals. */
       const uint8_t hold_integral =
@@ -508,12 +529,11 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
       }
     }
 
-    double collective = current_throttle_command + altitude_modifier;
+    double collective = altitude_control_paused ? paused_collective :
+        current_throttle_command + altitude_modifier;
     if (takeoff_collective_slew_active && !landing_active)
     {
-      const double previous_collective = 0.25 *
-          (Motors_Speed.front_left + Motors_Speed.front_right +
-           Motors_Speed.back_right + Motors_Speed.back_left);
+      const double previous_collective = FlightControl_AppliedCollective();
       const double requested_collective = collective;
       collective = FlightControl_SlewValue(previous_collective,
           requested_collective, Config.takeoffThrottleRampPerSecond * dt);
@@ -572,7 +592,7 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
                               .Vz = flightData.Vz,
                               .Vz_valid = flightData.Vz_valid,
                               .altitude = flightData.takeoff_altitude,
-                              .base_throttle = current_throttle_command,
+                              .base_throttle = altitude_control_paused ? paused_collective : current_throttle_command,
                               .m1_speed = Motors_Speed.front_left,
                               .m2_speed = Motors_Speed.front_right,
                               .m3_speed = Motors_Speed.back_right,
@@ -593,7 +613,7 @@ HAL_StatusTypeDef FlightControl_Update(double dt)
                               .altitude_d = pid_altitude.d_term,
                               .loop_dt_ms = dt * 1000.0,
                               .altitude_target = altitude_target_cm,
-                              .altitude_control_active = altitude_control_active,
+                              .altitude_control_active = altitude_control_active && !altitude_control_paused,
                               .mixer_limited = mixer_limited,
                               .landing_active = landing_active,
                               .attitude_trace = flightData.attitude_trace,

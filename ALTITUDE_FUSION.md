@@ -34,9 +34,19 @@ an independently measured distance to assess absolute accuracy.
 | Input or policy | Starting value and purpose |
 | --- | --- |
 | Prediction | Constant speed between accepted echoes. A prediction gap over 100 ms increases uncertainty and skips integration over the missing interval. |
-| SRF05 validation | Driver range 8–400 cm, minimum tilt scale 0.80, normal 3.5σ and 30 cm innovation gates. Recovery after a stale track requires an echo within 25 cm of the last accepted height and at most 30 cm from the prediction. Sonar corrections are limited to 8 cm normally and 4 cm during recovery. |
+| SRF05 validation | Driver range 8–400 cm, minimum tilt scale 0.80, normal 3.5σ and 30 cm innovation gates. Sonar-only tracking limits changes from the last accepted echo to 25 cm. Height corrections are bounded by 8 cm for tracking and confirmed maneuvers, and 4 cm for acquisition and stale recovery. |
 | Isolated echoes during tracking | Project up to five accepted echoes from the 300 ms leading up to the last good echo to the time of the new echo using estimated vertical speed. Once the history contains three echoes, reject a new echo that disagrees with their median. The gate starts at 6 cm and widens with vertical speed and the age of the last accepted echo. The Kalman update uses the new echo only. |
 | SRF05 confirmation | Typically three consistent echoes across at least 100 ms. A tight near-ground first track or a return close to a recent anchor can qualify with two across at least 45 ms. Above 45 ms observation delay, an echo is too old. For shorter delays the residual uses a constant-speed time projection and the update uses a higher measurement variance. |
+
+After three accepted echoes on a fresh sonar-only track, measurement standard
+deviation uses 2 cm plus 1% of height and 0.5 m/s times the echo delay. This
+gives each new echo more weight as speed changes. Initial acquisition and
+stale recovery retain the previous uncertainty model.
+
+If the projected median misses a reversal, an echo near an actual recent
+height can start confirmation. A faster climb or descent can also qualify
+when consecutive steps follow the established motion. A single conflicting
+echo cannot update height or refresh the last accepted timestamp.
 
 ## Altitude control
 
@@ -58,14 +68,18 @@ The moving PID setpoint then approaches the configured target at 20 cm/s.
 A controlled LAND slews toward the existing 12 cm
 threshold at 10 cm/s before gradual throttle-down. Configured motor limits,
 takeoff timeouts, descent timeout, attitude limit, heartbeat and DISARM
-remain in the control path. Loss of valid height during automatic altitude
-control starts the existing gradual throttle-down from the applied collective.
+remain in the control path. By default loss of valid height during automatic
+climb or hover starts gradual throttle-down from the applied collective.
+With **Altitude loss landing** unchecked, the controller holds that collective,
+freezes the target and skips altitude PID until height becomes valid again.
+Recovery limits collective changes to the configured takeoff ramp rate.
+An active LAND always switches to throttle-down if it loses valid height.
 
 Host tests simulate reaching an 80 cm target with disagreeing MPU6050 and
 BMP280 inputs, tracking through an isolated false echo, and switching to
 throttle-down after loss of usable SRF05 height during hover or controlled
-descent. They also cover the initial absence of usable echoes and the
-no-rise takeoff timeout.
+descent. They also cover holding throttle and resuming control, independent
+takeoff timeouts and the initial absence of usable echoes.
 
 ## Replay and host build
 
@@ -77,6 +91,19 @@ cmake --build build/altitude-fusion/host --config Release
 ctest --test-dir build/altitude-fusion/host -C Release --output-on-failure
 python tests/altitude_fusion/replay.py "$env:USERPROFILE\Desktop\flight_controller_altitude_fusion_agent.zip" --executable build/altitude-fusion/host/Release/altitude_fusion_replay.exe --output build/altitude-fusion/replay-coast --plot --previous-policy
 ```
+
+For the current firmware, use a full-rate DroneLogger CSV with the raw echo
+and IMU timestamps. This command selects sonar-only simulation.
+
+```powershell
+python tests/altitude_fusion/replay.py "path/to/samples.csv" --sonar-only --executable build/altitude-fusion/host/Release/altitude_fusion_replay.exe --output build/altitude-fusion/sonar-replay
+```
+
+This mode uses attitude for tilt compensation and skips IMU acceleration and
+pressure updates. It approximates the interval between echo correction and
+publication as 1 ms. Compare only rows with valid height, and count each echo
+timestamp once. Replay holds the recorded inputs fixed and cannot predict how
+the aircraft would move under different control outputs.
 
 The replay reproduces the historical IMU, BMP280 and SRF05 fusion and also
 accepts a DroneLogger `samples.csv`. The chart requires

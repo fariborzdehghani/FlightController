@@ -236,6 +236,79 @@ static void TestSonarHistoryAndHold(void)
   CHECK(e.sonar_age_ms == 501U && !e.height_valid && !e.velocity_valid && !e.sonar_coasting);
 }
 
+/* Replay the shape of the Dec 12 climb at 90 ms per echo. Use the same
+ * two prediction steps as acquisition, with no IMU or pressure input. */
+static AltitudeFusionDecision_t Ping(AltitudeFusion_t *f, float cm)
+{
+  const uint32_t now = f->last_prediction_ms + 90U;
+  for (unsigned i = 0; i < 6; ++i)
+  {
+    AltitudeFusion_Predict(f, now - 76U + 15U * i, NULL);
+    if (i < 5) AltitudeFusion_Predict(f, now - 75U + 15U * i, NULL);
+  }
+  const float before = f->state[0];
+  const AltitudeFusionDecision_t decision =
+      AltitudeFusion_CorrectSonar(f, cm * 0.01f, 1.0f, now - 12U, false);
+  CHECK(fabsf(f->state[0] - before) <= 0.08001f);
+  if (decision != ALTITUDE_FUSION_ACCEPTED) CHECK(f->state[0] == before);
+  AltitudeFusion_Predict(f, now, NULL);
+  CheckCovariance(f);
+  return decision;
+}
+
+static void TestSonarManeuvers(void)
+{
+  AltitudeFusion_t f;
+  AltitudeFusion_Reset(&f);
+  AltitudeFusion_Arm(&f, 0U, 0.0f, false);
+  AltitudeFusion_BeginFlight(&f, 0U);
+  for (unsigned i = 0; i < 23; ++i)
+    CHECK(Ping(&f, 110.0f) == ALTITUDE_FUSION_REJECTED_INNOVATION);
+  CHECK(!AltitudeFusion_GetEstimate(&f, true).height_valid);
+  const float climb[] = {11.3f, 10.5f, 12.9f, 13.1f, 17.4f};
+  for (unsigned i = 0; i < sizeof(climb) / sizeof(climb[0]); ++i) Ping(&f, climb[i]);
+  CHECK(AltitudeFusion_GetEstimate(&f, true).height_valid);
+  CHECK(Ping(&f, 116.5f) == ALTITUDE_FUSION_REJECTED_INNOVATION);
+  CHECK(Ping(&f, 26.8f) == ALTITUDE_FUSION_ACCEPTED);
+  CHECK(Ping(&f, 35.1f) == ALTITUDE_FUSION_ACCEPTED);
+  CHECK(fabsf(f.state[0] - 0.351f) < 0.025f);
+  CHECK(Ping(&f, 122.3f) == ALTITUDE_FUSION_REJECTED_INNOVATION);
+  const float crest[] = {37.7f, 42.3f, 44.1f, 46.0f, 49.1f, 49.8f, 50.3f,
+                         49.4f, 48.6f, 47.9f, 45.9f, 40.3f, 45.2f};
+  for (unsigned i = 0; i < sizeof(crest) / sizeof(crest[0]); ++i)
+  {
+    CHECK(Ping(&f, crest[i]) == ALTITUDE_FUSION_ACCEPTED);
+    CHECK(AltitudeFusion_GetEstimate(&f, true).height_valid);
+  }
+  AltitudeFusion_t false_step = f;
+  /* Two identical echoes cannot confirm acceleration. Later, the descending
+   * prediction itself can reach the echo under the normal history gate. */
+  CHECK(Ping(&false_step, 32.8f) == ALTITUDE_FUSION_CONFIRMING);
+  CHECK(Ping(&false_step, 32.8f) == ALTITUDE_FUSION_CONFIRMING);
+  CHECK(Ping(&false_step, 32.8f) == ALTITUDE_FUSION_ACCEPTED);
+  CHECK(Ping(&f, 32.8f) == ALTITUDE_FUSION_CONFIRMING);
+  CHECK(Ping(&f, 24.6f) == ALTITUDE_FUSION_ACCEPTED);
+  CHECK(Ping(&f, 90.3f) == ALTITUDE_FUSION_REJECTED_INNOVATION);
+  CHECK(Ping(&f, 15.3f) == ALTITUDE_FUSION_ACCEPTED);
+  CHECK(f.state[0] < 0.22f && f.state[1] < 0.0f);
+
+  /* Dec 11 reversal. The first low echo must not move the estimate alone.
+   * Confirm the return, then reject a distant echo while rebuilding history. */
+  AltitudeFusion_Reset(&f);
+  AltitudeFusion_Arm(&f, 0U, 0.0f, false);
+  AltitudeFusion_BeginFlight(&f, 0U);
+  for (unsigned i = 0; i < 24; ++i) Ping(&f, 110.0f);
+  const float rise[] = {9.8f, 9.3f, 11.9f, 19.3f, 18.2f, 22.1f, 27.8f, 113.6f,
+                        32.0f, 34.1f, 34.6f, 37.1f, 36.6f, 38.3f, 42.9f, 45.4f};
+  for (unsigned i = 0; i < sizeof(rise) / sizeof(rise[0]); ++i) Ping(&f, rise[i]);
+  CHECK(Ping(&f, 33.6f) == ALTITUDE_FUSION_CONFIRMING);
+  CHECK(Ping(&f, 32.1f) == ALTITUDE_FUSION_ACCEPTED);
+  CHECK(Ping(&f, 32.9f) == ALTITUDE_FUSION_ACCEPTED);
+  CHECK(f.state[1] < 0.0f);
+  CHECK(Ping(&f, 136.3f) == ALTITUDE_FUSION_REJECTED_INNOVATION);
+  CHECK(Ping(&f, 61.6f) == ALTITUDE_FUSION_REJECTED_INNOVATION);
+}
+
 static void TestControlValidity(void)
 {
   AltitudeFusion_t f;
@@ -431,6 +504,7 @@ int main(void)
   TestFlight();
   TestLossAndFalseEchoes();
   TestSonarHistoryAndHold();
+  TestSonarManeuvers();
   TestControlValidity();
   TestOptionalSonarValidity();
   TestTimingAndSensorOptions();

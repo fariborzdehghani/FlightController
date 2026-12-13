@@ -141,6 +141,7 @@ typedef struct {
     double takeoffThrottleRampPerSecond;
     double takeoffAltitudeCm;
     uint8_t disableSrf05Failsafe; // Legacy config field. 0 enables takeoff timeout landing.
+    uint8_t disableAltitudeLossLanding; // 0 lands on loss of usable altitude.
     double pidMaxIPart;
     double pidMaxOutput;    // Add this new field
     PIDConfig_t pitch;

@@ -71,6 +71,7 @@ uint8_t CoreHelpers_IsConfigValid(const DroneConfig_t *config)
       config->takeoffAltitudeCm < TAKEOFF_ALTITUDE_MIN_CM ||
       config->takeoffAltitudeCm > TAKEOFF_ALTITUDE_MAX_CM ||
       config->disableSrf05Failsafe > 1U ||
+      config->disableAltitudeLossLanding > 1U ||
       config->pidMaxIPart < 0.0 || config->pidMaxIPart > 100.0 ||
       config->pidMaxOutput < 0.0 ||
       config->pidMaxOutput > 100.0)

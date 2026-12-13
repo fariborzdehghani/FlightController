@@ -313,6 +313,19 @@ static bool SonarAgreesWithHistory(const AltitudeFusion_t *f, float measured_m,
   return fabsf(measured_m - median_m) <= gate_m;
 }
 
+/* At a reversal, projecting every old echo forward can move the median
+ * away from the aircraft. Only allow confirmation near an observed height. */
+static bool SonarNearRecentHeight(const AltitudeFusion_t *f, float measured_m)
+{
+  for (unsigned i = 0U; i < f->sonar_history_count; ++i)
+  {
+    if (f->sonar_accepted_ms - f->sonar_history_ms[i] <= ALTITUDE_FUSION_SONAR_FRESH_MS &&
+        fabsf(measured_m - f->sonar_history_m[i]) <= SONAR_HISTORY_BASE_GATE_M)
+      return true;
+  }
+  return false;
+}
+
 static AltitudeFusionDecision_t CheckSonar(AltitudeFusion_t *f, float range_m,
     float tilt_scale, uint32_t sample_ms, bool allow_reacquisition)
 {
@@ -341,28 +354,41 @@ static AltitudeFusionDecision_t CheckSonar(AltitudeFusion_t *f, float range_m,
   const float measured_m = range_m * tilt_scale - f->offset_m;
   const float residual = measured_m - (f->state[HEIGHT] - f->state[SPEED] * dt);
   f->sonar_residual_m = residual;
-  const float sigma = 0.04f + 0.02f * fminf(fabsf(f->state[HEIGHT]), 4.0f) + 2.0f * dt;
+  const uint32_t gap_ms = sample_ms - f->sonar_accepted_ms;
+  const bool recent = f->sonar_accepted != 0U && gap_ms <= ALTITUDE_FUSION_SONAR_FRESH_MS;
+  const bool tracking = recent && !f->imu_used &&
+      f->sonar_history_count >= SONAR_HISTORY_MIN_SAMPLES;
+  /* The residual already accounts for echo delay. Give fresh, history-checked
+   * echoes more weight than a constant-speed prediction during maneuvers. */
+  const float range = fminf(fabsf(f->state[HEIGHT]), 4.0f);
+  const float sigma = tracking ? 0.02f + 0.01f * range + 0.5f * dt
+                               : 0.04f + 0.02f * range + 2.0f * dt;
   const float variance = sigma * sigma;
   float ph[N];
   const float s = ProjectMeasurementCovariance(f, dt, false, ph) + variance;
   const float prediction_sigma = sqrtf(s);
-  const uint32_t gap_ms = sample_ms - f->sonar_accepted_ms;
-  const bool recent = f->sonar_accepted != 0U && gap_ms <= ALTITUDE_FUSION_SONAR_FRESH_MS;
-  if (recent && !SonarAgreesWithHistory(f, measured_m, sample_ms, gap_ms))
+  const bool agrees = recent && SonarAgreesWithHistory(f, measured_m, sample_ms, gap_ms);
+  const bool returning = tracking && !agrees && residual * f->state[SPEED] < 0.0f &&
+      SonarNearRecentHeight(f, measured_m);
+  /* A faster climb or descent can also outrun the projected history.
+   * Require two fresh, consecutive steps along the established motion. */
+  const float step = measured_m - f->last_sonar_m;
+  const float from_last_m = fabsf(step);
+  const bool accelerating = tracking && !agrees && !returning && fabsf(f->state[SPEED]) >= 0.10f &&
+      step * f->state[SPEED] > 0.0f && from_last_m <= 0.03f + 1.2f * gap_ms * 0.001f;
+  if (recent && !agrees && !returning && !accelerating)
   {
     f->sonar_candidates = 0U;
     return ALTITUDE_FUSION_REJECTED_INNOVATION;
   }
 
+  /* Keep the 25 cm sonar-only bound while rebuilding the history too. */
+  const bool local = f->sonar_accepted == 0U || from_last_m <= 0.25f;
   const float motion_gate = 0.08f + 3.0f * (float)gap_ms * 0.001f;
-  const bool normal = recent && fabsf(measured_m - f->last_sonar_m) <= motion_gate &&
+  const bool normal = agrees && (local || f->imu_used) && from_last_m <= motion_gate &&
       fabsf(residual) <= fminf(0.30f, 3.5f * prediction_sigma);
   if (!normal)
   {
-    /* Never re-anchor from a cluster alone or let covariance remove the
-     * absolute bound. Recovery uses recent motion and phase permission. */
-    const float from_last_m = fabsf(measured_m - f->last_sonar_m);
-    const bool local = f->sonar_accepted == 0U || from_last_m <= 0.25f;
     /* Once autonomous control is active, require closer agreement with
      * IMU prediction before considering a different echo track. */
     const float limit = local || allow_reacquisition ? 0.30f : 0.22f;
@@ -377,18 +403,23 @@ static AltitudeFusionDecision_t CheckSonar(AltitudeFusion_t *f, float range_m,
      * recover close to a recent anchor. Wider recovery needs three echoes. */
     const bool tight_pair = f->sonar_accepted == 0U
         ? fabsf(measured_m) <= 0.15f && fabsf(residual) <= 0.12f
-        : gap_ms <= SONAR_LOCAL_RECOVERY_MS && from_last_m <= 0.08f;
+        : returning || (gap_ms <= SONAR_LOCAL_RECOVERY_MS && from_last_m <= 0.08f);
     const uint32_t candidate_gap = sample_ms - f->sonar_candidate_ms;
-    const float separation = fabsf(measured_m - f->sonar_candidate_m);
+    const float previous_step = f->sonar_candidate_m - f->last_sonar_m;
+    const float next_step = measured_m - f->sonar_candidate_m;
+    const float separation = fabsf(next_step);
+    const bool continuing = accelerating && previous_step * next_step > 0.0f &&
+        separation >= 0.03f && fabsf(next_step - previous_step) <= 0.05f;
     const float residual_change = fabsf(residual - f->sonar_candidate_residual_m);
     if (f->sonar_candidates == 0U || candidate_gap > SONAR_MAX_CONFIRM_GAP_MS ||
+        (accelerating && !continuing) ||
         separation > 0.06f + 2.0f * candidate_gap * 0.001f || residual_change > 0.10f)
     {
       f->sonar_candidates = 0U;
       f->sonar_candidate_start_ms = sample_ms;
       f->sonar_pair = tight_pair;
     }
-    else f->sonar_pair = f->sonar_pair && tight_pair && separation <= 0.035f;
+    else f->sonar_pair = continuing || (f->sonar_pair && tight_pair && separation <= 0.035f);
     f->sonar_candidate_residual_m = residual;
     f->sonar_candidate_ms = sample_ms;
     f->sonar_candidate_m = measured_m;
@@ -401,7 +432,8 @@ static AltitudeFusionDecision_t CheckSonar(AltitudeFusion_t *f, float range_m,
   }
 
   f->sonar_candidates = 0U;
-  if (!Correct(f, residual, s, ph, false, true, true, normal ? 0.08f : 0.04f, 0.30f))
+  const float max_correction_m = normal || returning || accelerating ? 0.08f : 0.04f;
+  if (!Correct(f, residual, s, ph, false, true, true, max_correction_m, 0.30f))
     return ALTITUDE_FUSION_REJECTED_STATE;
 
   /* Update the median reference only after the new echo corrects the

@@ -461,7 +461,8 @@ void HandlePackage(const uint8_t *data, uint8_t length)
     }
 
     DroneConfig_t candidate = Config;
-    candidate.disableSrf05Failsafe = length > 46u ? data[46] : 0U;
+    candidate.disableSrf05Failsafe = data[46];
+    candidate.disableAltitudeLossLanding = data[47];
     candidate.armThrottle = data[1];
     candidate.minThrottle = data[2];
     candidate.maxThrottle = data[3];

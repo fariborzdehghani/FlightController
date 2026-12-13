@@ -21,10 +21,11 @@ static inline bool CommandPacket_IsValidShape(const uint8_t *packet,
      * aircraft ignores while learning its own throttle. Both receivers agree. */
     if (packet[43] != 0u && (packet[43] < packet[1] ||
         packet[43] > packet[3] || packet[43] > 100u)) return false;
-    /* 44/45 are recorder-only metadata; 46 disables the SRF05 failsafe. */
+    /* 44/45 are recorder metadata. 46 disables takeoff timeout landing,
+     * 47 disables altitude loss landing. Zero keeps each enabled. */
     if (packet[35] != 0u || packet[40] != 0u || packet[44] != 0u ||
-        packet[45] != 0u || packet[46] > 1u) return false;
-    reserved_start = 47u;
+        packet[45] != 0u || packet[46] > 1u || packet[47] > 1u) return false;
+    reserved_start = 48u;
     break;
   case 2u: /* DISARM=0, ARM=1, TAKEOFF=2, LAND=3, throttle +/-1%=4/5. */
     if (packet[1] > 5u ||

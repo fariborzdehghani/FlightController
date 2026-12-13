@@ -90,8 +90,8 @@ def rows_for_replay(samples):
     return records, inputs
 
 
-def run_native(executable, inputs, offset, optional_sonar):
-    command = [str(executable.resolve()), str(int(optional_sonar))]
+def run_native(executable, inputs, offset, mode):
+    command = [str(executable.resolve()), mode]
     if offset is not None:
         command.append(str(offset))
     return subprocess.run(command, input="\n".join(inputs) + "\n", encoding="utf-8",
@@ -170,17 +170,19 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="output directory")
     parser.add_argument("--offset-m", type=float, help="independently measured sonar offset in metres")
     parser.add_argument("--plot", action="store_true", help="make a comparison PNG (requires matplotlib)")
-    parser.add_argument("--previous-policy", action="store_true", help="use existing sonar-required control policy")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--previous-policy", action="store_true", help="historical sonar-required fusion")
+    modes.add_argument("--sonar-only", action="store_true", help="current SRF05 estimator with attitude for tilt only")
     args = parser.parse_args()
     samples, reference = read_input(args.input)
     records, inputs = rows_for_replay(samples)
-    optional_sonar = not args.previous_policy
-    replay = run_native(args.executable, inputs, args.offset_m, optional_sonar)
+    mode = "sonar-only" if args.sonar_only else "0" if args.previous_policy else "1"
+    replay = run_native(args.executable, inputs, args.offset_m, mode)
     result = list(csv.DictReader(io.StringIO(replay)))
     if len(records) != len(result):
         raise RuntimeError("Native replay did not produce one estimate per input")
     for prefix in sorted({max(1, len(inputs) // 3), max(1, len(inputs) * 2 // 3)}):
-        prefix_output = run_native(args.executable, inputs[:prefix], args.offset_m, optional_sonar)
+        prefix_output = run_native(args.executable, inputs[:prefix], args.offset_m, mode)
         if replay.splitlines()[:prefix + 1] != prefix_output.splitlines():
             raise RuntimeError(f"Causal prefix check failed at {prefix} samples")
 

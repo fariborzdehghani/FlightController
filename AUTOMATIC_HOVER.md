@@ -31,9 +31,11 @@ and TAKEOFF. The maximum throttle also bounds the initial liftoff search.
 - Learning pauses during motion, tilt, saturation or landing. A stopped flight retains its last estimate
   for logging; a new start/takeoff learns again. Nothing is written to flash.
 
-The takeoff timeout landing option controls the liftoff and target-settle
-timeouts. Loss of a usable fused height during automatic altitude control
-starts gradual throttle-down from the applied collective.
+**Takeoff timeout landing** controls the liftoff and target-settle timeouts.
+**Altitude loss landing** independently controls gradual throttle-down if
+height becomes invalid during automatic climb or hover. With it off, the
+controller holds the last applied collective until valid height returns.
+The aircraft can gain or lose height while throttle is held.
 LAND, DISARM, heartbeat and maximum-angle behavior remain in place.
 
 This feature controls height and attitude. Horizontal position hold requires

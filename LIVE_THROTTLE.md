@@ -23,11 +23,10 @@ landing and while disarmed. The desktop can still edit arm throttle while disarm
 DISARM and connection loss clear the desktop's manual state; a new firmware ARM
 starts at configured arm throttle. DISARM before starting automatic takeoff again.
 
-The heartbeat failsafe and existing SRF05 automatic-landing setting remain active.
-In manual mode an initial absence of altitude reports near the ground does not
-start an automatic takeoff timeout. Losing usable altitude after reporting has
-started still initiates landing when the SRF05 failsafe is enabled. Manual throttle
-does not hold an altitude.
+The heartbeat failsafe remains active. Manual throttle does not hold altitude.
+Taking over manually stops automatic takeoff timeouts and altitude control,
+including any pending resumption of altitude control after a dropout.
+**Altitude loss landing** applies during automatic climb and hover.
 
 ## Protocol and companion changes
 

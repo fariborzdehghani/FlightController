@@ -207,8 +207,8 @@ at a 15 ms control-loop period. Sampling follows actual control updates.
 Longer tests overwrite the oldest records, and the download reports the
 number overwritten. A forced first and final event preserve short attempts,
 even those shorter than one sample interval. Manual DISARM, hard faults, and ordinary control-link stops freeze the
-recording. Altitude loss after confirmed liftoff and takeoff timeouts now keep
-recording through a gradual throttle-down, freezing only once motors stop.
+recording. When altitude loss or a takeoff timeout triggers landing, recording
+continues through gradual throttle-down and freezes when the motors stop.
 A link timeout during that landing does not interrupt the rundown; an explicit
 operator DISARM remains immediate. A bridge timeout outside landing is still
 marked as link loss rather than a pilot stop.
@@ -605,11 +605,13 @@ invalid attitude/timing, excessive tilt and hardware
 failures still take priority over this wait. A liftoff/target timeout starts a
 gradual rundown, since an unconfirmed aircraft might nevertheless be airborne.
 
-After liftoff is confirmed, altitude becoming unavailable starts a latched
-landing phase. This is an internal phase of TAKEOFF/FLYING, recorded with flag
-bit 5 (value 32); it does not change packet layouts, archive sizes or state enum
-values. Updated desktop playback displays LANDING and includes a Gradual landing
-sample column/filter. The final stopped event clears this active-phase flag.
+After confirmed liftoff, loss of usable altitude starts landing by default.
+With **Altitude loss landing** off, the aircraft holds the last applied collective
+and clears the altitude-control flag until valid height returns. Takeoff timeouts
+remain independent. Once landing starts, it stays active. The recorder marks
+this phase of TAKEOFF/FLYING with flag bit 5 (value 32). Desktop playback
+displays LANDING and includes a Gradual landing sample column/filter.
+The final stopped event clears this active-phase flag.
 
 Landing starts from the **mean of the four actual applied motor commands**,
 including any altitude PID contribution/mixer limiting. Collective decreases by

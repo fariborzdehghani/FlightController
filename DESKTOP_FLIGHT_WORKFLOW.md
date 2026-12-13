@@ -57,21 +57,26 @@ Flash updated aircraft firmware and restart the updated desktop to use full
 serial traces. No new command fields, radio-bridge update or CubeMX changes
 are required for this serial-stream addition.
 
-In the header, **SRF05 automatic landing** defaults to checked. Change it
-while disarmed and press **SET CONFIG** to apply it to the aircraft. Disabling
-it bypasses liftoff timeout, takeoff-target timeout and automatic altitude-loss
-landing. The initial ramp remains bounded by the existing takeoff throttle
-ceiling. If altitude is lost after altitude control starts, the controller
-holds the applied collective and stops using altitude PID; attitude control
-continues. LAND, DISARM, maximum-angle protection, motor limits and heartbeat
-protection remain active. This mode cannot guarantee an altitude hold.
+The upper-right toolbar has two independent landing options. Both default to
+checked. Change them while disarmed and press **SET CONFIG** to apply them.
 
-Configuration byte 46 is now a boolean opt-out: `0` keeps automatic landing
-enabled (including legacy zero-filled packets); `1` disables it. Bytes 44/45
-remain zero in commands and carry metadata only in recorded configurations.
-Bytes 47–63 remain reserved and zero. Both firmware validators and the desktop
-builder/decoder share this unchanged 64-byte packet layout. Update the aircraft,
-radio bridge and desktop together to use the switch.
+- **Takeoff timeout landing** starts landing if liftoff or settling at the
+  target takes too long. This timer still runs when altitude loss landing is off.
+- **Altitude loss landing** starts gradual throttle-down if usable height is
+  lost during automatic climb or hover. With this option off, the controller
+  holds the last applied average motor command, pauses altitude PID and keeps
+  stabilizing attitude. The aircraft can climb or descend during this pause.
+  When valid height returns, altitude control resumes with a limited throttle
+  change rate. Manual throttle takeover cancels automatic control.
+
+LAND still finishes with gradual throttle-down if height is unavailable.
+DISARM, maximum-angle protection, motor limits and heartbeat behavior are unchanged.
+
+In the 64-byte configuration packet, byte 46 controls takeoff timeout landing
+and byte 47 controls altitude loss landing. Each uses `0` for enabled and `1`
+for disabled. Bytes 44/45 carry recorder metadata only. Bytes 48–63 remain
+reserved and zero. Older firmware rejects a nonzero byte 47. Update both
+firmware projects and DroneLogger together before disabling this option.
 
 BMP280 initialization/read failures no longer stop the aircraft. Failed reads
 mark barometer altitude unavailable and report once per outage; finite reads

@@ -49,6 +49,19 @@ static void MakeRequest(uint8_t request[64], uint8_t operation, uint32_t id, uin
 
 int main(int argc, char **argv)
 {
+  uint8_t config[COMMAND_PACKET_SIZE] = {PACKET_TYPE_CONFIGURATION};
+  for (unsigned flags = 0; flags < 4; ++flags)
+  {
+    config[46] = flags & 1u;
+    config[47] = flags >> 1;
+    assert(CommandPacket_IsValidShape(config, sizeof(config)));
+  }
+  config[47] = 2u;
+  assert(!CommandPacket_IsValidShape(config, sizeof(config)));
+  config[47] = 0u;
+  config[48] = 1u;
+  assert(!CommandPacket_IsValidShape(config, sizeof(config)));
+
   uint8_t request[64], response[64];
   tick = UINT32_MAX - 1000u;
   const uint32_t waiting_since = tick;
